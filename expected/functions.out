@@ -4,17 +4,26 @@
 LOAD 'pg_refstats';
 CREATE EXTENSION pg_refstats;
 -- Statistics kinds
-SET pg_refstats.kinds = 'mcv';
+SET pg_refstats.kinds = 'ndistinct';
 CREATE TABLE k1 (atref bytea, arref bytea);
-SET pg_refstats.kinds = 'ndistinct,dependencies,mcv';
+SET pg_refstats.kinds = 'ndistinct,dependencies';
 CREATE TABLE k2 (atref bytea, arref bytea);
+-- mcv is rejected, alone or in a list
+SET pg_refstats.kinds = 'mcv';
+ERROR:  invalid value for parameter "pg_refstats.kinds": "mcv"
+DETAIL:  Statistics kind "mcv" is not supported.
+HINT:  An MCV list on a reference pair inflates the frequency of sampled references and makes planning slower; use "dependencies" and "ndistinct".
+SET pg_refstats.kinds = 'ndistinct,dependencies,mcv';
+ERROR:  invalid value for parameter "pg_refstats.kinds": "ndistinct,dependencies,mcv"
+DETAIL:  Statistics kind "mcv" is not supported.
+HINT:  An MCV list on a reference pair inflates the frequency of sampled references and makes planning slower; use "dependencies" and "ndistinct".
 RESET pg_refstats.kinds;
 CREATE TABLE k3 (atref bytea, arref bytea);
 SELECT rel, kinds FROM pg_refstats_objects WHERE rel::text LIKE 'k_' ORDER BY 1;
- rel |  kinds  
------+---------
- k1  | {m}
- k2  | {d,f,m}
+ rel | kinds 
+-----+-------
+ k1  | {d}
+ k2  | {d,f}
  k3  | {d,f}
 (3 rows)
 

@@ -200,11 +200,25 @@ WHERE _recordertref = '\x00000008' AND _recorderrref = '\x...';
 | `pg_refstats.enable` | `on` | master switch for automatic creation (set it `off` with `PGOPTIONS` if you want a restore not to create anything) |
 | `pg_refstats.permanent_tables` | `on` | handle permanent (and unlogged) tables |
 | `pg_refstats.temp_tables` | `on` | handle temporary tables; no effect while Tantor's `enable_temp_memory_catalog` is on |
-| `pg_refstats.kinds` | `dependencies, ndistinct` | statistics kinds: any of `dependencies`, `ndistinct`, `mcv` |
+| `pg_refstats.kinds` | `dependencies, ndistinct` | statistics kinds: any of `dependencies`, `ndistinct` |
 
-`mcv` is not in the default on purpose: there are usually far more distinct
-references than MCV slots, the pairs don't make it into the list, and the MCV
-part then pushes the estimate of a single-reference filter back to one row.
+`mcv` is rejected. It was tried on the recorder pair of a 1C:ERP base, with
+`default_statistics_target = 2500`, and did harm on both counts:
+
+- **The frequencies are wrong.** ANALYZE samples whole blocks, and the rows of
+  one document sit next to each other, so a document that makes it into the
+  sample brings many of its rows along. One document got an MCV frequency nine
+  times its real share, and the row estimate for a lookup by that reference was
+  ten times too high.
+- **Planning gets slow.** Every selectivity estimate on the pair walks the whole
+  list (up to 5000 items), and a register with many indexes estimates the same
+  clauses once per index path. Planning a simple lookup by recorder went from
+  about 0.1 ms to 1–6 ms, and planning time over a whole load test grew about
+  fourfold.
+
+`dependencies` and `ndistinct` alone cost about 0.02 ms of planning on the same
+queries. MCV lists will come back when join selectivity can use extended
+statistics, which is where they would pay off.
 
 | function / view | |
 |---|---|

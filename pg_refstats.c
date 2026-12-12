@@ -100,7 +100,17 @@ typedef struct RefPair
 
 /*
  * Check the list of statistics kinds.  Accepts a comma-separated list of
- * "dependencies", "ndistinct" and "mcv".
+ * "dependencies" and "ndistinct".
+ *
+ * "mcv" is rejected on purpose.  A reference pair has far more distinct values
+ * than MCV slots, and ANALYZE samples whole blocks while the rows of one
+ * document sit next to each other: the documents that do make it into the
+ * list get their frequency inflated several times.  Every selectivity
+ * estimate on the pair also walks the whole list, and a register with many
+ * indexes estimates the same clauses once per index path, so planning gets
+ * an order of magnitude slower.  The MCV part pays off only once join
+ * selectivity can use extended statistics; until then it is cost without
+ * benefit.
  */
 static bool
 check_kinds(char **newval, void **extra, GucSource source)
@@ -128,9 +138,17 @@ check_kinds(char **newval, void **extra, GucSource source)
 	{
 		char	   *kind = (char *) lfirst(lc);
 
+		if (strcmp(kind, "mcv") == 0)
+		{
+			GUC_check_errdetail("Statistics kind \"mcv\" is not supported.");
+			GUC_check_errhint("An MCV list on a reference pair inflates the frequency of sampled "
+							  "references and makes planning slower; use \"dependencies\" and \"ndistinct\".");
+			pfree(raw);
+			list_free(elems);
+			return false;
+		}
 		if (strcmp(kind, "dependencies") != 0 &&
-			strcmp(kind, "ndistinct") != 0 &&
-			strcmp(kind, "mcv") != 0)
+			strcmp(kind, "ndistinct") != 0)
 		{
 			GUC_check_errdetail("Unrecognized statistics kind: \"%s\".", kind);
 			pfree(raw);
@@ -880,7 +898,7 @@ _PG_init(void)
 							 NULL, NULL, NULL);
 
 	DefineCustomStringVariable(MODULE_NAME ".kinds",
-							   "Statistics kinds to build: dependencies, ndistinct, mcv.",
+							   "Statistics kinds to build: dependencies, ndistinct.",
 							   NULL,
 							   &refstats_kinds,
 							   "dependencies, ndistinct",
