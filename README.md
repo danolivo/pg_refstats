@@ -103,7 +103,16 @@ tables alone instead of adding regular catalog rows on top of it.
   runs without errors and ends exactly as dumped. User objects are never
   touched.
 - **Runs as the table owner**, in a security-restricted operation with local
-  GUC changes, like index builds do.
+  GUC changes, like index builds do. Only the table owner may call
+  `pg_refstats_build()` on it, and only the owner's explicit
+  `CREATE STATISTICS` replaces an automatic object.
+- **Concurrent manual builds are serialized.** The check for existing objects
+  happens under the `ShareUpdateExclusiveLock` that `CREATE STATISTICS` takes
+  anyway, so two sessions building on one table never race (see the isolation
+  test).
+- **Rolled-back tables are forgotten.** Relations created inside a
+  subtransaction that is rolled back are dropped from the list of pending
+  work, so their OIDs can't be picked up later.
 - Skipped during `pg_upgrade` (binary upgrade mode), inside
   `CREATE EXTENSION` scripts, for system catalogs and TOAST tables.
 
@@ -224,6 +233,8 @@ part then pushes the estimate of a single-reference filter back to one row.
 ```
 make USE_PGXS=1 installcheck
 ```
+
+runs the regression tests (`sql/`) and the isolation test (`specs/`).
 
 ## License
 

@@ -84,3 +84,32 @@ DROP TABLE k1, k2, k3, old1, old2, old3, f1, own1 CASCADE;
 DROP FUNCTION mk();
 REVOKE CREATE ON SCHEMA public FROM refstats_owner;
 DROP ROLE refstats_owner;
+
+-- A relation created and rolled back inside a subtransaction is forgotten;
+-- the next table is handled as usual
+LOAD 'pg_refstats';
+CREATE EXTENSION pg_refstats;
+DO $$
+BEGIN
+  BEGIN
+    CREATE TABLE sx1 AS SELECT '\x01'::bytea AS atref, '\x02'::bytea AS arref, 1/0 AS boom;
+  EXCEPTION WHEN division_by_zero THEN
+    RAISE NOTICE 'rolled back';
+  END;
+  CREATE TABLE sx2 (btref bytea, brref bytea);
+END $$;
+SELECT to_regclass('sx1') IS NULL AS sx1_gone;
+SELECT statname FROM pg_refstats_objects WHERE rel = 'sx2'::regclass;
+
+-- Only the table owner may replace an automatic object with an explicit one
+CREATE ROLE refstats_other;
+GRANT CREATE ON SCHEMA public TO refstats_other;
+CREATE TABLE sx3 (ctref bytea, crref bytea);
+SET ROLE refstats_other;
+CREATE STATISTICS public.sx3_c_refstat (mcv) ON ctref, crref FROM public.sx3;
+RESET ROLE;
+SELECT statname, kinds FROM pg_refstats_objects WHERE rel = 'sx3'::regclass;
+REVOKE CREATE ON SCHEMA public FROM refstats_other;
+DROP ROLE refstats_other;
+DROP TABLE sx2, sx3;
+DROP EXTENSION pg_refstats;

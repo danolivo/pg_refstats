@@ -10,6 +10,7 @@ EXTENSION = pg_refstats
 DATA = pg_refstats--1.0.sql
 
 REGRESS = permanent temp functions
+ISOLATION = concurrent_build
 
 ifdef USE_PGXS
 PG_CONFIG ?= pg_config

@@ -1,0 +1,24 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1b s1build s2build s1c s2list
+step s1b: BEGIN;
+step s1build: SELECT pg_refstats_build('race');
+pg_refstats_build
+-----------------
+                1
+(1 row)
+
+step s2build: SELECT pg_refstats_build('race'); <waiting ...>
+step s1c: COMMIT;
+step s2build: <... completed>
+pg_refstats_build
+-----------------
+                0
+(1 row)
+
+step s2list: SELECT stxname FROM pg_statistic_ext WHERE stxrelid = 'race'::regclass;
+stxname       
+--------------
+race_x_refstat
+(1 row)
+

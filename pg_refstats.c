@@ -42,6 +42,7 @@
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "nodes/pg_list.h"
+#include "storage/lmgr.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
@@ -69,10 +70,18 @@ static object_access_hook_type prev_object_access_hook = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility_hook = NULL;
 
 /*
- * OIDs of relations created or altered by the current utility command.
- * Lives in TopMemoryContext; cleared after each utility command and on
- * transaction abort.
+ * Relations created or altered by the current utility command, with the
+ * subtransaction nesting level at which that happened.  Lives in
+ * TopMemoryContext; cleared after each utility command, on transaction abort,
+ * and trimmed on subtransaction abort, so that an OID of a relation that was
+ * rolled back never stays in the list.
  */
+typedef struct Candidate
+{
+	Oid			relid;
+	int			nestlevel;
+} Candidate;
+
 static List *candidates = NIL;
 static bool xact_callback_registered = false;
 
@@ -291,9 +300,10 @@ choose_stat_name(const char *relname, const char *prefix, Oid nspid)
  * Temporary tables: the object goes into the session's temporary schema (the
  * table's own namespace), so names of different sessions never collide, and
  * it is dropped together with the table.  No comment and no dependency on the
- * extension: a temporary table may be created thousands of times per run and
- * every extra catalog row counts.  An extension-level DROP must not reach
- * into other sessions' temporary schemas either.
+ * extension: temporary tables are created by every session (1C creates each
+ * one once per session and then reuses it), and every extra catalog row
+ * counts.  An extension-level DROP must not reach into other sessions'
+ * temporary schemas either.
  *
  * Returns true if the object was created.
  */
@@ -304,7 +314,14 @@ create_pair_statistics(Relation rel, RefPair *pair)
 	bool		is_temp = RelationUsesLocalBuffers(rel);
 	Oid			nspid = RelationGetNamespace(rel);
 	char	   *nspname = get_namespace_name(nspid);
-	char	   *relname = RelationGetRelationName(rel);
+	/*
+	 * Copy the names now: the CommandCounterIncrement() below rebuilds the
+	 * relcache entry, and nothing guarantees that rd_att or rd_rel survive
+	 * it at the same address.
+	 */
+	char	   *relname = pstrdup(RelationGetRelationName(rel));
+	char	   *trefname = pstrdup(NameStr(TupleDescAttr(tupdesc, pair->tref - 1)->attname));
+	char	   *rrefname = pstrdup(NameStr(TupleDescAttr(tupdesc, pair->rref - 1)->attname));
 	char	   *statname;
 	StringInfoData sql;
 	int			ret;
@@ -319,8 +336,8 @@ create_pair_statistics(Relation rel, RefPair *pair)
 	appendStringInfo(&sql, "CREATE STATISTICS %s (%s) ON %s, %s FROM %s",
 					 quote_qualified_identifier(nspname, statname),
 					 refstats_kinds,
-					 quote_identifier(NameStr(TupleDescAttr(tupdesc, pair->tref - 1)->attname)),
-					 quote_identifier(NameStr(TupleDescAttr(tupdesc, pair->rref - 1)->attname)),
+					 quote_identifier(trefname),
+					 quote_identifier(rrefname),
 					 quote_qualified_identifier(nspname, relname));
 
 	if (SPI_connect() != SPI_OK_CONNECT)
@@ -356,9 +373,7 @@ create_pair_statistics(Relation rel, RefPair *pair)
 	}
 
 	elog(DEBUG1, "%s: created statistics %s.%s on %s.%s (%s, %s)",
-		 MODULE_NAME, nspname, statname, nspname, relname,
-		 NameStr(TupleDescAttr(tupdesc, pair->tref - 1)->attname),
-		 NameStr(TupleDescAttr(tupdesc, pair->rref - 1)->attname));
+		 MODULE_NAME, nspname, statname, nspname, relname, trefname, rrefname);
 
 	pfree(sql.data);
 	return true;
@@ -412,9 +427,20 @@ process_relation(Oid relid, bool forced, bool temp_ok)
 	pairs = find_ref_pairs(rel);
 	if (pairs == NIL)
 	{
+		/* Nothing done: don't keep thousands of locks in build_all() */
 		relation_close(rel, AccessShareLock);
 		return 0;
 	}
+
+	/*
+	 * Take the lock CREATE STATISTICS will take anyway before checking for
+	 * existing objects.  It conflicts with itself, so two sessions running
+	 * pg_refstats_build() on one table are serialized, and the second one
+	 * sees the objects of the first (acquiring the lock processes pending
+	 * invalidations).  A no-op for a table this transaction has just created
+	 * or altered: it already holds AccessExclusiveLock.
+	 */
+	LockRelationOid(relid, ShareUpdateExclusiveLock);
 
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
 	SetUserIdAndSecContext(rel->rd_rel->relowner,
@@ -430,7 +456,8 @@ process_relation(Oid relid, bool forced, bool temp_ok)
 	AtEOXact_GUC(false, save_nestlevel);
 	SetUserIdAndSecContext(save_userid, save_sec_context);
 
-	relation_close(rel, AccessShareLock);
+	/* Locks are kept until the end of the transaction */
+	relation_close(rel, NoLock);
 	return created;
 }
 
@@ -543,8 +570,39 @@ refstats_xact_callback(XactEvent event, void *arg)
 	if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT)
 	{
 		/* The list lives in TopMemoryContext: free it explicitly */
-		list_free(candidates);
+		list_free_deep(candidates);
 		candidates = NIL;
+	}
+}
+
+/*
+ * A relation created inside a subtransaction that is rolled back no longer
+ * exists, and its OID could in principle be reused: forget it.  On commit of
+ * a subtransaction its candidates move to the parent level.
+ */
+static void
+refstats_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+						  SubTransactionId parentSubid, void *arg)
+{
+	int			level = GetCurrentTransactionNestLevel();
+	ListCell   *lc;
+
+	if (candidates == NIL)
+		return;
+
+	foreach(lc, candidates)
+	{
+		Candidate  *c = (Candidate *) lfirst(lc);
+
+		if (c->nestlevel < level)
+			continue;
+		if (event == SUBXACT_EVENT_ABORT_SUB)
+		{
+			candidates = foreach_delete_current(candidates, lc);
+			pfree(c);
+		}
+		else if (event == SUBXACT_EVENT_COMMIT_SUB)
+			c->nestlevel = level - 1;
 	}
 }
 
@@ -556,6 +614,8 @@ static void
 refstats_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 					   int subId, void *arg)
 {
+	ListCell   *lc;
+
 	if (prev_object_access_hook)
 		(*prev_object_access_hook) (access, classId, objectId, subId, arg);
 
@@ -564,11 +624,19 @@ refstats_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 	if (!refstats_enable || !IsNormalProcessingMode())
 		return;
 
-	if (!list_member_oid(candidates, objectId))
+	foreach(lc, candidates)
+	{
+		if (((Candidate *) lfirst(lc))->relid == objectId)
+			return;
+	}
+
 	{
 		MemoryContext oldctx = MemoryContextSwitchTo(TopMemoryContext);
+		Candidate  *c = palloc(sizeof(Candidate));
 
-		candidates = lappend_oid(candidates, objectId);
+		c->relid = objectId;
+		c->nestlevel = GetCurrentTransactionNestLevel();
+		candidates = lappend(candidates, c);
 		MemoryContextSwitchTo(oldctx);
 	}
 }
@@ -643,6 +711,15 @@ yield_to_explicit_statistics(CreateStatsStmt *stmt)
 		same = true;
 	ReleaseSysCache(tup);
 
+	/*
+	 * Only the table owner may replace the object.  Anyone else's CREATE
+	 * STATISTICS would fail on the privilege check anyway; don't drop
+	 * anything on their behalf, even inside a transaction that is going to
+	 * roll back.
+	 */
+	if (same && !object_ownercheck(RelationRelationId, relid, GetUserId()))
+		same = false;
+
 	if (same)
 	{
 		ObjectAddress obj;
@@ -686,7 +763,7 @@ refstats_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 
 	if (!IsTransactionState() || !auto_mode_allowed())
 	{
-		list_free(todo);
+		list_free_deep(todo);
 		return;
 	}
 
@@ -696,7 +773,7 @@ refstats_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 
 		foreach(lc, todo)
 		{
-			Oid			relid = lfirst_oid(lc);
+			Oid			relid = ((Candidate *) lfirst(lc))->relid;
 
 			if (relation_needs_work(relid, temp_ok))
 				process_relation_safely(relid, temp_ok);
@@ -704,7 +781,7 @@ refstats_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	}
 	PG_FINALLY();
 	{
-		list_free(todo);
+		list_free_deep(todo);
 	}
 	PG_END_TRY();
 }
@@ -822,6 +899,7 @@ _PG_init(void)
 	if (!xact_callback_registered)
 	{
 		RegisterXactCallback(refstats_xact_callback, NULL);
+		RegisterSubXactCallback(refstats_subxact_callback, NULL);
 		xact_callback_registered = true;
 	}
 }
