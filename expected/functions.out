@@ -1,0 +1,153 @@
+--
+-- Settings and functions
+--
+LOAD 'pg_refstats';
+CREATE EXTENSION pg_refstats;
+-- Statistics kinds
+SET pg_refstats.kinds = 'mcv';
+CREATE TABLE k1 (atref bytea, arref bytea);
+SET pg_refstats.kinds = 'ndistinct,dependencies,mcv';
+CREATE TABLE k2 (atref bytea, arref bytea);
+RESET pg_refstats.kinds;
+CREATE TABLE k3 (atref bytea, arref bytea);
+SELECT rel, kinds FROM pg_refstats_objects WHERE rel::text LIKE 'k_' ORDER BY 1;
+ rel |  kinds  
+-----+---------
+ k1  | {m}
+ k2  | {d,f,m}
+ k3  | {d,f}
+(3 rows)
+
+SET pg_refstats.kinds = 'histogram';
+ERROR:  invalid value for parameter "pg_refstats.kinds": "histogram"
+DETAIL:  Unrecognized statistics kind: "histogram".
+SET pg_refstats.kinds = '';
+ERROR:  invalid value for parameter "pg_refstats.kinds": ""
+DETAIL:  At least one statistics kind is required.
+SHOW pg_refstats.kinds;
+    pg_refstats.kinds    
+-------------------------
+ dependencies, ndistinct
+(1 row)
+
+-- An error while creating statistics never breaks CREATE TABLE: an event
+-- trigger that rejects CREATE STATISTICS turns it into a WARNING
+CREATE FUNCTION no_stats() RETURNS event_trigger AS $$
+BEGIN
+  RAISE EXCEPTION 'statistics are not welcome here';
+END $$ LANGUAGE plpgsql;
+CREATE EVENT TRIGGER no_stats ON ddl_command_start
+  WHEN TAG IN ('CREATE STATISTICS') EXECUTE FUNCTION no_stats();
+CREATE TABLE e1 (etref bytea, erref bytea);
+WARNING:  pg_refstats: could not create statistics on table "e1": statistics are not welcome here
+HINT:  The table itself was created.
+SELECT count(*) FROM pg_statistic_ext WHERE stxrelid = 'e1'::regclass;
+ count 
+-------
+     0
+(1 row)
+
+-- ... while the manual build reports the error as is
+SELECT pg_refstats_build('e1');
+ERROR:  statistics are not welcome here
+CONTEXT:  PL/pgSQL function no_stats() line 3 at RAISE
+SQL statement "CREATE STATISTICS public.e1_e_refstat (dependencies, ndistinct) ON etref, erref FROM public.e1"
+DROP EVENT TRIGGER no_stats;
+DROP FUNCTION no_stats();
+DROP TABLE e1;
+-- Reserved prefix
+SET pg_refstats.no_such_setting = on;
+ERROR:  invalid configuration parameter name "pg_refstats.no_such_setting"
+DETAIL:  "pg_refstats" is a reserved prefix.
+-- pg_refstats_build_all() for tables created before the module was loaded
+SET pg_refstats.enable = off;
+CREATE TABLE old1 (_recordertref bytea, _recorderrref bytea);
+CREATE TABLE old2 (_fld1_rtref bytea, _fld1_rrref bytea, _fld2tref bytea, _fld2rref bytea);
+CREATE TABLE old3 (a int);
+RESET pg_refstats.enable;
+SELECT pg_refstats_build_all();
+ pg_refstats_build_all 
+-----------------------
+                     3
+(1 row)
+
+SELECT pg_refstats_build_all();
+ pg_refstats_build_all 
+-----------------------
+                     0
+(1 row)
+
+SELECT rel, statname, columns FROM pg_refstats_objects WHERE rel::text LIKE 'old%' ORDER BY 2;
+ rel  |       statname        |            columns            
+------+-----------------------+-------------------------------
+ old1 | old1_recorder_refstat | {_recordertref,_recorderrref}
+ old2 | old2_fld1_refstat     | {_fld1_rtref,_fld1_rrref}
+ old2 | old2_fld2_refstat     | {_fld2tref,_fld2rref}
+(3 rows)
+
+-- Not a table
+CREATE VIEW v1 AS SELECT * FROM old1;
+SELECT pg_refstats_build('v1');
+ pg_refstats_build 
+-------------------
+                 0
+(1 row)
+
+-- CREATE TABLE inside a function
+CREATE FUNCTION mk() RETURNS void AS $$
+BEGIN
+  EXECUTE 'CREATE TABLE f1 (ctref bytea, crref bytea)';
+END $$ LANGUAGE plpgsql;
+SELECT mk();
+ mk 
+----
+ 
+(1 row)
+
+SELECT statname FROM pg_refstats_objects WHERE rel = 'f1'::regclass;
+   statname   
+--------------
+ f1_c_refstat
+(1 row)
+
+-- Table owned by another role: statistics are created as the table owner
+CREATE ROLE refstats_owner;
+GRANT CREATE ON SCHEMA public TO refstats_owner;
+SET ROLE refstats_owner;
+CREATE TABLE public.own1 (otref bytea, orref bytea);
+RESET ROLE;
+SELECT r.rolname FROM pg_statistic_ext s JOIN pg_roles r ON r.oid = s.stxowner
+WHERE s.stxrelid = 'own1'::regclass;
+    rolname     
+----------------
+ refstats_owner
+(1 row)
+
+-- Only the owner may build statistics on a table by hand
+CREATE TABLE own2 (ptref bytea, prref bytea);
+SET pg_refstats.enable = off;
+CREATE TABLE own3 (qtref bytea, qrref bytea);
+RESET pg_refstats.enable;
+SET ROLE refstats_owner;
+SELECT pg_refstats_build('own3');
+ERROR:  must be owner of table own3
+SELECT pg_refstats_build_all();
+ pg_refstats_build_all 
+-----------------------
+                     0
+(1 row)
+
+RESET ROLE;
+SELECT count(*) FROM pg_statistic_ext WHERE stxrelid = 'own3'::regclass;
+ count 
+-------
+     0
+(1 row)
+
+DROP TABLE own2, own3;
+DROP EXTENSION pg_refstats;
+DROP TABLE k1, k2, k3, old1, old2, old3, f1, own1 CASCADE;
+NOTICE:  drop cascades to view v1
+DROP FUNCTION mk();
+REVOKE CREATE ON SCHEMA public FROM refstats_owner;
+DROP ROLE refstats_owner;

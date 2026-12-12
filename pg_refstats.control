@@ -1,0 +1,5 @@
+# pg_refstats extension
+comment = 'Extended statistics on 1C:Enterprise reference column pairs (TRef/RRef)'
+default_version = '1.0'
+module_pathname = '$libdir/pg_refstats'
+relocatable = false
