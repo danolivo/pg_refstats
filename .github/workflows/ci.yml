@@ -25,8 +25,9 @@ jobs:
 
       - name: Build and install
         run: |
-          make USE_PGXS=1 COPT=-Werror
-          sudo make USE_PGXS=1 install
+          PGC=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+          make USE_PGXS=1 PG_CONFIG=$PGC COPT=-Werror
+          sudo make USE_PGXS=1 PG_CONFIG=$PGC install
 
       - name: Start an instance
         run: |
@@ -35,7 +36,9 @@ jobs:
                  -o "-c unix_socket_directories=$RUNNER_TEMP -c port=5432" -w start
 
       - name: Regression tests
-        run: make USE_PGXS=1 installcheck PGHOST=$RUNNER_TEMP PGPORT=5432
+        run: |
+          make USE_PGXS=1 PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config \
+               installcheck PGHOST=$RUNNER_TEMP PGPORT=5432
 
       - name: Show differences
         if: failure()
