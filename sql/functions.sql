@@ -5,10 +5,13 @@ LOAD 'pg_refstats';
 CREATE EXTENSION pg_refstats;
 
 -- Statistics kinds
-SET pg_refstats.kinds = 'mcv';
+SET pg_refstats.kinds = 'ndistinct';
 CREATE TABLE k1 (atref bytea, arref bytea);
-SET pg_refstats.kinds = 'ndistinct,dependencies,mcv';
+SET pg_refstats.kinds = 'ndistinct,dependencies';
 CREATE TABLE k2 (atref bytea, arref bytea);
+-- mcv is rejected, alone or in a list
+SET pg_refstats.kinds = 'mcv';
+SET pg_refstats.kinds = 'ndistinct,dependencies,mcv';
 RESET pg_refstats.kinds;
 CREATE TABLE k3 (atref bytea, arref bytea);
 SELECT rel, kinds FROM pg_refstats_objects WHERE rel::text LIKE 'k_' ORDER BY 1;
