@@ -63,7 +63,7 @@ PG_MODULE_MAGIC;
 static bool refstats_enable = true;
 static bool refstats_permanent = true;
 static bool refstats_temp = true;
-static char *refstats_kinds = "dependencies, ndistinct";
+static char *refstats_kinds = "ndistinct, mcv";
 
 /* Previous hooks */
 static object_access_hook_type prev_object_access_hook = NULL;
@@ -100,17 +100,14 @@ typedef struct RefPair
 
 /*
  * Check the list of statistics kinds.  Accepts a comma-separated list of
- * "dependencies" and "ndistinct".
+ * "ndistinct", "mcv" and "dependencies", in any combination.
  *
- * "mcv" is rejected on purpose.  A reference pair has far more distinct values
- * than MCV slots, and ANALYZE samples whole blocks while the rows of one
- * document sit next to each other: the documents that do make it into the
- * list get their frequency inflated several times.  Every selectivity
- * estimate on the pair also walks the whole list, and a register with many
- * indexes estimates the same clauses once per index path, so planning gets
- * an order of magnitude slower.  The MCV part pays off only once join
- * selectivity can use extended statistics; until then it is cost without
- * benefit.
+ * The default is "ndistinct, mcv": the MCV list of the pair is what a join
+ * estimator that probes the referenced table needs (pg_refjoinsel, branch
+ * master).  It has a price, see the README: ANALYZE samples whole blocks, so
+ * the documents that make it into the list get their frequency inflated, and
+ * every selectivity estimate on the pair walks the whole list.  "dependencies,
+ * ndistinct" gives the behaviour of earlier versions.
  */
 static bool
 check_kinds(char **newval, void **extra, GucSource source)
@@ -138,17 +135,9 @@ check_kinds(char **newval, void **extra, GucSource source)
 	{
 		char	   *kind = (char *) lfirst(lc);
 
-		if (strcmp(kind, "mcv") == 0)
-		{
-			GUC_check_errdetail("Statistics kind \"mcv\" is not supported.");
-			GUC_check_errhint("An MCV list on a reference pair inflates the frequency of sampled "
-							  "references and makes planning slower; use \"dependencies\" and \"ndistinct\".");
-			pfree(raw);
-			list_free(elems);
-			return false;
-		}
 		if (strcmp(kind, "dependencies") != 0 &&
-			strcmp(kind, "ndistinct") != 0)
+			strcmp(kind, "ndistinct") != 0 &&
+			strcmp(kind, "mcv") != 0)
 		{
 			GUC_check_errdetail("Unrecognized statistics kind: \"%s\".", kind);
 			pfree(raw);
@@ -898,10 +887,10 @@ _PG_init(void)
 							 NULL, NULL, NULL);
 
 	DefineCustomStringVariable(MODULE_NAME ".kinds",
-							   "Statistics kinds to build: dependencies, ndistinct.",
+							   "Statistics kinds to build: any of ndistinct, mcv, dependencies.",
 							   NULL,
 							   &refstats_kinds,
-							   "dependencies, ndistinct",
+							   "ndistinct, mcv",
 							   PGC_USERSET,
 							   GUC_LIST_INPUT,
 							   check_kinds, NULL, NULL);

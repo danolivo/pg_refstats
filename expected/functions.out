@@ -8,24 +8,22 @@ SET pg_refstats.kinds = 'ndistinct';
 CREATE TABLE k1 (atref bytea, arref bytea);
 SET pg_refstats.kinds = 'ndistinct,dependencies';
 CREATE TABLE k2 (atref bytea, arref bytea);
--- mcv is rejected, alone or in a list
 SET pg_refstats.kinds = 'mcv';
-ERROR:  invalid value for parameter "pg_refstats.kinds": "mcv"
-DETAIL:  Statistics kind "mcv" is not supported.
-HINT:  An MCV list on a reference pair inflates the frequency of sampled references and makes planning slower; use "dependencies" and "ndistinct".
+CREATE TABLE k4 (atref bytea, arref bytea);
 SET pg_refstats.kinds = 'ndistinct,dependencies,mcv';
-ERROR:  invalid value for parameter "pg_refstats.kinds": "ndistinct,dependencies,mcv"
-DETAIL:  Statistics kind "mcv" is not supported.
-HINT:  An MCV list on a reference pair inflates the frequency of sampled references and makes planning slower; use "dependencies" and "ndistinct".
+CREATE TABLE k5 (atref bytea, arref bytea);
+-- the default: ndistinct, mcv
 RESET pg_refstats.kinds;
 CREATE TABLE k3 (atref bytea, arref bytea);
 SELECT rel, kinds FROM pg_refstats_objects WHERE rel::text LIKE 'k_' ORDER BY 1;
- rel | kinds 
------+-------
+ rel |  kinds  
+-----+---------
  k1  | {d}
  k2  | {d,f}
- k3  | {d,f}
-(3 rows)
+ k4  | {m}
+ k5  | {d,f,m}
+ k3  | {d,m}
+(5 rows)
 
 SET pg_refstats.kinds = 'histogram';
 ERROR:  invalid value for parameter "pg_refstats.kinds": "histogram"
@@ -34,9 +32,9 @@ SET pg_refstats.kinds = '';
 ERROR:  invalid value for parameter "pg_refstats.kinds": ""
 DETAIL:  At least one statistics kind is required.
 SHOW pg_refstats.kinds;
-    pg_refstats.kinds    
--------------------------
- dependencies, ndistinct
+ pg_refstats.kinds 
+-------------------
+ ndistinct, mcv
 (1 row)
 
 -- An error while creating statistics never breaks CREATE TABLE: an event
@@ -60,7 +58,7 @@ SELECT count(*) FROM pg_statistic_ext WHERE stxrelid = 'e1'::regclass;
 SELECT pg_refstats_build('e1');
 ERROR:  statistics are not welcome here
 CONTEXT:  PL/pgSQL function no_stats() line 3 at RAISE
-SQL statement "CREATE STATISTICS public.e1_e_refstat (dependencies, ndistinct) ON etref, erref FROM public.e1"
+SQL statement "CREATE STATISTICS public.e1_e_refstat (ndistinct, mcv) ON etref, erref FROM public.e1"
 DROP EVENT TRIGGER no_stats;
 DROP FUNCTION no_stats();
 DROP TABLE e1;
@@ -191,13 +189,13 @@ CREATE ROLE refstats_other;
 GRANT CREATE ON SCHEMA public TO refstats_other;
 CREATE TABLE sx3 (ctref bytea, crref bytea);
 SET ROLE refstats_other;
-CREATE STATISTICS public.sx3_c_refstat (mcv) ON ctref, crref FROM public.sx3;
+CREATE STATISTICS public.sx3_c_refstat (dependencies) ON ctref, crref FROM public.sx3;
 ERROR:  must be owner of table sx3
 RESET ROLE;
 SELECT statname, kinds FROM pg_refstats_objects WHERE rel = 'sx3'::regclass;
    statname    | kinds 
 ---------------+-------
- sx3_c_refstat | {d,f}
+ sx3_c_refstat | {d,m}
 (1 row)
 
 REVOKE CREATE ON SCHEMA public FROM refstats_other;

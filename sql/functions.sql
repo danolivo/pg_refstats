@@ -9,9 +9,11 @@ SET pg_refstats.kinds = 'ndistinct';
 CREATE TABLE k1 (atref bytea, arref bytea);
 SET pg_refstats.kinds = 'ndistinct,dependencies';
 CREATE TABLE k2 (atref bytea, arref bytea);
--- mcv is rejected, alone or in a list
 SET pg_refstats.kinds = 'mcv';
+CREATE TABLE k4 (atref bytea, arref bytea);
 SET pg_refstats.kinds = 'ndistinct,dependencies,mcv';
+CREATE TABLE k5 (atref bytea, arref bytea);
+-- the default: ndistinct, mcv
 RESET pg_refstats.kinds;
 CREATE TABLE k3 (atref bytea, arref bytea);
 SELECT rel, kinds FROM pg_refstats_objects WHERE rel::text LIKE 'k_' ORDER BY 1;
@@ -109,7 +111,7 @@ CREATE ROLE refstats_other;
 GRANT CREATE ON SCHEMA public TO refstats_other;
 CREATE TABLE sx3 (ctref bytea, crref bytea);
 SET ROLE refstats_other;
-CREATE STATISTICS public.sx3_c_refstat (mcv) ON ctref, crref FROM public.sx3;
+CREATE STATISTICS public.sx3_c_refstat (dependencies) ON ctref, crref FROM public.sx3;
 RESET ROLE;
 SELECT statname, kinds FROM pg_refstats_objects WHERE rel = 'sx3'::regclass;
 REVOKE CREATE ON SCHEMA public FROM refstats_other;

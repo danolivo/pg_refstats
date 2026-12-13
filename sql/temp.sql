@@ -2,6 +2,9 @@
 -- Temporary tables
 --
 LOAD 'pg_refstats';
+-- These tests show what functional dependencies do for the estimates; the
+-- default kinds (ndistinct, mcv) are covered in functions.sql.
+SET pg_refstats.kinds = 'dependencies, ndistinct';
 CREATE EXTENSION pg_refstats;
 
 -- A temporary table as 1C builds it for a query result: composite-type field

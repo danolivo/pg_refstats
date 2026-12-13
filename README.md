@@ -41,14 +41,16 @@ identifier condition and underestimates the row count by a factor of
 estimate is 50 times too low, and the planner picks nested loops and index
 probes for data that is much larger than it expects.
 
-Extended statistics on the pair fix that for restriction clauses and give the
-planner the right number of distinct pairs for `GROUP BY`, `DISTINCT` and
-Memoize:
+Extended statistics on the pair help in three ways, one per kind:
 
 ```
-dependencies: {"3 => 2": 1.000000}    -- RRef determines TRef
-ndistinct:    {"2, 3": <number of distinct RRef>}
+ndistinct:    {"2, 3": <number of distinct RRef>}  -- groups: GROUP BY, DISTINCT, Memoize
+mcv:          the most frequent (TRef, RRef) pairs -- join estimation (pg_refjoinsel, branch master)
+dependencies: {"3 => 2": 1.000000}                 -- RRef determines TRef: restriction clauses
 ```
+
+The default kinds are `ndistinct, mcv`. See `pg_refstats.kinds` below for what
+each choice costs.
 
 ## What it does
 
@@ -60,7 +62,7 @@ including the composite `_RTRef`/`_RRRef` form. For each pair that has no
 statistics object yet it runs
 
 ```sql
-CREATE STATISTICS <schema>.<table>_<prefix>_refstat (dependencies, ndistinct)
+CREATE STATISTICS <schema>.<table>_<prefix>_refstat (ndistinct, mcv)  -- pg_refstats.kinds
     ON <p>tref, <p>rref FROM <schema>.<table>;
 ```
 
@@ -181,8 +183,8 @@ SELECT * FROM pg_refstats_pairs('_accumrg100');
 SELECT statname, columns, kinds FROM pg_refstats_objects;
            statname           |            columns            | kinds
 ------------------------------+-------------------------------+-------
- _accumrg100_fld102_refstat   | {_fld102_rtref,_fld102_rrref} | {d,f}
- _accumrg100_recorder_refstat | {_recordertref,_recorderrref} | {d,f}
+ _accumrg100_fld102_refstat   | {_fld102_rtref,_fld102_rrref} | {d,m}
+ _accumrg100_recorder_refstat | {_recordertref,_recorderrref} | {d,m}
 ```
 
 With 2 000 documents of 20 types, 10 records each, after `ANALYZE`:
@@ -190,7 +192,9 @@ With 2 000 documents of 20 types, 10 records each, after `ANALYZE`:
 ```sql
 EXPLAIN SELECT * FROM _accumrg100
 WHERE _recordertref = '\x00000008' AND _recorderrref = '\x...';
--- rows=10 with the statistics, rows=1 without
+-- rows=10 with kinds = 'dependencies, ndistinct'
+-- rows=1 without statistics, and also with any kinds that include mcv:
+--   this pair is not in the MCV list, see below
 ```
 
 ## Interface
@@ -200,11 +204,27 @@ WHERE _recordertref = '\x00000008' AND _recorderrref = '\x...';
 | `pg_refstats.enable` | `on` | master switch for automatic creation (set it `off` with `PGOPTIONS` if you want a restore not to create anything) |
 | `pg_refstats.permanent_tables` | `on` | handle permanent (and unlogged) tables |
 | `pg_refstats.temp_tables` | `on` | handle temporary tables; no effect while Tantor's `enable_temp_memory_catalog` is on |
-| `pg_refstats.kinds` | `dependencies, ndistinct` | statistics kinds: any of `dependencies`, `ndistinct` |
+| `pg_refstats.kinds` | `ndistinct, mcv` | statistics kinds: any combination of `ndistinct`, `mcv`, `dependencies` |
 
-`mcv` is rejected. It was tried on the recorder pair of a 1C:ERP base, with
-`default_statistics_target = 2500`, and did harm on both counts:
+Which kinds to choose depends on what the statistics are for.
 
+- **`ndistinct, mcv` (the default)** feeds a join estimator that looks up the
+  most frequent pairs of the referencing table in the referenced one: the
+  `master` branch of [pg_refjoinsel](https://github.com/danolivo/pg_refjoinsel)
+  needs the MCV list and the number of distinct pairs. Without such an
+  estimator, the MCV part costs more than it brings.
+- **`dependencies, ndistinct`** is the behaviour of earlier versions. It gives
+  the best estimates for restriction clauses on one reference.
+
+An MCV list on a reference pair has its price. It was tried on the recorder
+pair of a 1C:ERP base, with `default_statistics_target = 2500`:
+
+- **Restriction estimates of rare references drop to one row.** A pair that
+  is not in the list is estimated from what the list leaves over, and with
+  far more references than MCV slots that comes out at the bottom.
+  `dependencies` in the same object do not help: the MCV list takes the
+  clauses first. In the example above, a lookup by one document is estimated
+  at 1 row with `mcv` in the kinds and at 10 without it.
 - **The frequencies are wrong.** ANALYZE samples whole blocks, and the rows of
   one document sit next to each other, so a document that makes it into the
   sample brings many of its rows along. One document got an MCV frequency nine
@@ -217,8 +237,14 @@ WHERE _recordertref = '\x00000008' AND _recorderrref = '\x...';
   fourfold.
 
 `dependencies` and `ndistinct` alone cost about 0.02 ms of planning on the same
-queries. MCV lists will come back when join selectivity can use extended
-statistics, which is where they would pay off.
+queries. A shorter list makes the planning cost smaller and does not touch the
+per-column statistics: `ALTER STATISTICS ... SET STATISTICS 200`, then
+`ANALYZE`. pg_refjoinsel looks at no more than 128 items of the list with its
+default settings.
+
+The kinds apply only to objects created from now on. To switch existing
+objects, drop them (`pg_refstats_remove()`) and build them again
+(`pg_refstats_build_all()`), then `ANALYZE`.
 
 | function / view | |
 |---|---|
