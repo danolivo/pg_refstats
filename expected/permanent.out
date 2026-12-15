@@ -21,17 +21,17 @@ CREATE TABLE _accumrg100 (
   _fld103rref    bytea
 );
 SELECT * FROM pg_refstats_pairs('_accumrg100');
-     tref      |     rref      
----------------+---------------
- _recordertref | _recorderrref
- _fld102_rtref | _fld102_rrref
+     tref      |     rref      |     type     
+---------------+---------------+--------------
+ _recordertref | _recorderrref | 
+ _fld102_rtref | _fld102_rrref | _fld102_type
 (2 rows)
 
 SELECT statname, rel, columns, kinds FROM pg_refstats_objects ORDER BY 1;
-           statname           |     rel     |            columns            | kinds 
-------------------------------+-------------+-------------------------------+-------
- _accumrg100_fld102_refstat   | _accumrg100 | {_fld102_rtref,_fld102_rrref} | {d,f}
- _accumrg100_recorder_refstat | _accumrg100 | {_recordertref,_recorderrref} | {d,f}
+           statname           |     rel     |                  columns                   | kinds 
+------------------------------+-------------+--------------------------------------------+-------
+ _accumrg100_fld102_refstat   | _accumrg100 | {_fld102_type,_fld102_rtref,_fld102_rrref} | {d,f}
+ _accumrg100_recorder_refstat | _accumrg100 | {_recordertref,_recorderrref}              | {d,f}
 (2 rows)
 
 -- Nothing new on a second pass: the pairs already have statistics

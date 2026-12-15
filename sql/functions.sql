@@ -85,7 +85,7 @@ SELECT count(*) FROM pg_statistic_ext WHERE stxrelid = 'own3'::regclass;
 DROP TABLE own2, own3;
 
 DROP EXTENSION pg_refstats;
-DROP TABLE k1, k2, k3, old1, old2, old3, f1, own1 CASCADE;
+DROP TABLE k1, k2, k3, k4, k5, old1, old2, old3, f1, own1 CASCADE;
 DROP FUNCTION mk();
 REVOKE CREATE ON SCHEMA public FROM refstats_owner;
 DROP ROLE refstats_owner;

@@ -30,19 +30,20 @@ FROM pg_statistic_ext s WHERE s.stxrelid = 'tt1'::regclass ORDER BY 1;
 SELECT count(*) FROM pg_refstats_objects;
 
 -- 1C reuses temporary tables: emptying the table keeps the statistics
-INSERT INTO tt1 (_q_000_f_000_rtref, _q_000_f_000_rrref)
-SELECT decode(lpad(to_hex(r % 20), 8, '0'), 'hex'), decode(md5('r' || r), 'hex')
+INSERT INTO tt1 (_q_000_f_000_type, _q_000_f_000_rtref, _q_000_f_000_rrref)
+SELECT '\x08', decode(lpad(to_hex(r % 20), 8, '0'), 'hex'), decode(md5('r' || r), 'hex')
 FROM generate_series(1, 2000) r, generate_series(1, 5) l;
 TRUNCATE tt1;
 SELECT count(*) FROM pg_statistic_ext WHERE stxrelid = 'tt1'::regclass;
 
--- ANALYZE builds them (1C sends ANALYZE for its temporary tables itself)
-INSERT INTO tt1 (_q_000_f_000_rtref, _q_000_f_000_rrref)
-SELECT decode(lpad(to_hex(r % 20), 8, '0'), 'hex'), decode(md5('r' || r), 'hex')
+-- ANALYZE builds them (1C sends ANALYZE for its temporary tables itself);
+-- the composite field's object covers its type column too
+INSERT INTO tt1 (_q_000_f_000_type, _q_000_f_000_rtref, _q_000_f_000_rrref)
+SELECT '\x08', decode(lpad(to_hex(r % 20), 8, '0'), 'hex'), decode(md5('r' || r), 'hex')
 FROM generate_series(1, 2000) r, generate_series(1, 5) l;
 ANALYZE tt1;
-SELECT statistics_name, dependencies FROM pg_stats_ext
-WHERE tablename = 'tt1' AND statistics_name = 'tt1_q_000_f_000_r_refstat';
+SELECT statistics_name, attnames, dependencies FROM pg_stats_ext
+WHERE tablename = 'tt1' AND statistics_name = 'tt1_q_000_f_000_refstat';
 
 CREATE FUNCTION pg_temp.est_rows(q text) RETURNS integer AS $$
 DECLARE j json;

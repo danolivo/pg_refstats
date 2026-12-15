@@ -52,6 +52,31 @@ dependencies: {"3 => 2": 1.000000}                 -- RRef determines TRef: rest
 The default kinds are `ndistinct, mcv`. See `pg_refstats.kinds` below for what
 each choice costs.
 
+### Composite-type attributes
+
+An attribute of a composite type (one that can hold a reference or a number,
+a string, a date, ...) has one more column next to the pair:
+
+| column | content |
+|---|---|
+| `<p>_TYPE` | 1 byte: what the value is (`\x08` a reference, `\x01` undefined, `\x02`..`\x05` boolean, number, date, string) |
+| `<p>_RTRef`, `<p>_RRRef` | the reference; zero-filled when the value is not a reference |
+| `<p>_N`, `<p>_S`, `<p>_T`, `<p>_L` | the value when it is not a reference |
+
+The type column is determined by the pair too: every non-zero pair has exactly
+one type, and the all-zero filler pair groups the non-reference types. Queries
+compare all three columns together,
+
+```sql
+... ON t1._Q_001_F_012_TYPE  = t2._Q_001_F_012_TYPE
+   AND t1._Q_001_F_012_RTRef = t2._Q_001_F_012_RTRef
+   AND t1._Q_001_F_012_RRRef = t2._Q_001_F_012_RRRef
+```
+
+so the statistics object of such a pair covers the type column as well. With
+the type column outside the object, its clause is estimated separately and
+multiplied in.
+
 ## What it does
 
 The module watches for new tables and new columns (`object_access_hook`) and,
@@ -66,10 +91,37 @@ CREATE STATISTICS <schema>.<table>_<prefix>_refstat (ndistinct, mcv)  -- pg_refs
     ON <p>tref, <p>rref FROM <schema>.<table>;
 ```
 
+A composite pair `<x>_RTRef`/`<x>_RRRef` whose table also has a `bytea`
+column `<x>_TYPE` (same prefix, also compared case-insensitively) gets the
+type column in the same object:
+
+```sql
+CREATE STATISTICS <schema>.<table>_<x>_refstat (ndistinct, mcv)
+    ON <x>_type, <x>_rtref, <x>_rrref FROM <schema>.<table>;
+```
+
+Without a `<x>_TYPE` column the object stays on the two columns, and a plain
+pair (`<p>TRef`/`<p>RRef`) always does. The object names are the same in both
+cases.
+
 Everything that creates a table is covered: `CREATE TABLE`, `CREATE TABLE AS`,
 `SELECT INTO`, partitions, and `ALTER TABLE ADD COLUMN` that completes a pair.
-The statistics are built by the next `ANALYZE` (autovacuum for permanent
-tables; 1C sends `ANALYZE` for its temporary tables itself).
+If the type column is added before the pair is complete, or in the same
+command as the column that completes it, the object covers all three columns.
+If it is added later, when the pair already has its two-column object, that
+object stays as it is: automatic mode never drops statistics. Replace it with
+an upgrade, see below.
+
+`ALTER TABLE DROP COLUMN` is covered too. A statistics object depends on each
+of its columns, so dropping the type column of a composite pair drops the
+pair's object; after the command the module creates the two-column object on
+the pair again. Dropping a reference column breaks the pair, and nothing is
+created for it. Like `ADD COLUMN`, a `DROP COLUMN` makes the module create
+objects for every pair of the table that has none at that moment.
+
+The statistics are built by the next `ANALYZE` (autovacuum for new permanent
+tables that are being filled; 1C sends `ANALYZE` for its temporary tables
+itself). For existing tables run `ANALYZE` yourself, see Usage.
 
 ### Permanent and temporary tables are handled differently
 
@@ -95,14 +147,23 @@ tables alone instead of adding regular catalog rows on top of it.
   subtransaction; any error becomes a `WARNING`, and the table is created
   anyway. The manual functions report errors normally.
 - **No duplicates.** A pair that already has a statistics object on exactly
-  these two columns (created by hand, by a script, restored from a dump) is
-  skipped. A name that is taken gets a numeric suffix (`..._refstat1`).
+  its columns (created by hand, by a script, restored from a dump) is skipped.
+  A composite pair with a type column is also skipped when it has an object on
+  the two reference columns alone; only an explicit upgrade replaces the
+  module's own object of that kind (if there are several such objects, the
+  module's own one is chosen). A name that is taken gets a numeric suffix
+  (`..._refstat1`).
 - **Restores are clean.** pg_dump dumps the objects with the tables. On
   restore with the module loaded, `CREATE TABLE` creates an object first, and
   then the dump's `CREATE STATISTICS` arrives with the same name. If that name
-  belongs to an object the module created on the same two columns, the module
+  belongs to an object the module created on the same columns, the module
   drops its own object and lets the explicit definition win, so the restore
-  runs without errors and ends exactly as dumped. User objects are never
+  runs without errors and ends exactly as dumped. A dump taken with version
+  1.0 has two-column objects on composite pairs where the module now creates
+  three-column ones, so either shape counts as the same columns here: the
+  pair's two reference columns, or those and the pair's type column. Such a
+  dump restores cleanly too (and can be upgraded afterwards). Any other column
+  list under that name is a conflict, as before. User objects are never
   touched.
 - **Runs as the table owner**, in a security-restricted operation with local
   GUC changes, like index builds do. Only the table owner may call
@@ -164,27 +225,33 @@ module was loaded:
 
 ```sql
 SELECT pg_refstats_build_all();   -- all user tables; returns the number created
-ANALYZE;                          -- or wait for autovacuum
+ANALYZE;
 ```
+
+Run `ANALYZE` after building: a new statistics object has no data, and the
+planner ignores an object without data. Autovacuum analyzes a table only
+after enough of it has changed, which for a large, rarely modified table may
+take a very long time.
 
 Example:
 
 ```sql
 CREATE TABLE _accumrg100 (_period timestamp, _recordertref bytea,
                           _recorderrref bytea, _lineno numeric(9,0),
-                          _fld102_rtref bytea, _fld102_rrref bytea);
+                          _fld102_type bytea, _fld102_rtref bytea,
+                          _fld102_rrref bytea, _fld102_n numeric);
 
 SELECT * FROM pg_refstats_pairs('_accumrg100');
-     tref      |     rref
----------------+---------------
- _recordertref | _recorderrref
- _fld102_rtref | _fld102_rrref
+     tref      |     rref      |     type
+---------------+---------------+--------------
+ _recordertref | _recorderrref |
+ _fld102_rtref | _fld102_rrref | _fld102_type
 
 SELECT statname, columns, kinds FROM pg_refstats_objects;
-           statname           |            columns            | kinds
-------------------------------+-------------------------------+-------
- _accumrg100_fld102_refstat   | {_fld102_rtref,_fld102_rrref} | {d,m}
- _accumrg100_recorder_refstat | {_recordertref,_recorderrref} | {d,m}
+           statname           |                  columns                   | kinds
+------------------------------+--------------------------------------------+-------
+ _accumrg100_fld102_refstat   | {_fld102_type,_fld102_rtref,_fld102_rrref} | {d,m}
+ _accumrg100_recorder_refstat | {_recordertref,_recorderrref}              | {d,m}
 ```
 
 With 2 000 documents of 20 types, 10 records each, after `ANALYZE`:
@@ -248,11 +315,65 @@ objects, drop them (`pg_refstats_remove()`) and build them again
 
 | function / view | |
 |---|---|
-| `pg_refstats_pairs(regclass)` | reference pairs the module recognizes in a table |
+| `pg_refstats_pairs(regclass)` | reference pairs the module recognizes in a table: `tref`, `rref`, and `type` (the type column of a composite pair, NULL if there is none) |
 | `pg_refstats_build(regclass)` | create statistics on all pairs of a table, regardless of the settings; returns the number created |
-| `pg_refstats_build_all()` | the same for all user tables (and the session's temporary ones) |
-| `pg_refstats_objects` | statistics objects the module created on permanent tables |
+| `pg_refstats_build(regclass, upgrade boolean)` | the same; with `upgrade => true`, also replace the module's two-column objects on composite pairs that have a type column (replacements count as created) |
+| `pg_refstats_build_all()`, `pg_refstats_build_all(upgrade boolean)` | the same for all user tables (and the session's temporary ones) |
+| `pg_refstats_objects` | statistics objects the module created on permanent tables; `columns` lists the type column where the object has one |
 | `pg_refstats_remove()` | drop them; returns the number dropped |
+
+## Upgrading from version 1.0
+
+Version 1.0 created composite-pair objects on `<x>_RTRef`/`<x>_RRRef` only.
+After installing the new library, update the SQL interface in every database
+that has the extension:
+
+```sql
+ALTER EXTENSION pg_refstats UPDATE TO '1.1';
+```
+
+The update keeps `pg_refstats_build(regclass)` and `pg_refstats_build_all()`
+as they are and adds variants with an `upgrade` flag. `pg_refstats_pairs()`
+gets a new result column, so it is dropped and created again: privileges
+granted on it are lost, and the update fails if a view or another object
+depends on it (drop that object first and create it again afterwards).
+
+Existing statistics objects are not changed by the update, and new tables get
+three-column objects right away. To bring the existing objects up to date,
+either replace just the composite ones:
+
+```sql
+SELECT pg_refstats_build_all(upgrade => true);  -- returns the number replaced or created
+ANALYZE;                                        -- required, see below
+```
+
+or rebuild everything the module created (this also applies a changed
+`pg_refstats.kinds` to all objects):
+
+```sql
+SELECT pg_refstats_remove();
+SELECT pg_refstats_build_all();
+ANALYZE;
+```
+
+The upgrade replaces only objects that carry the module's comment, that is,
+objects the module created on permanent tables. The replacement keeps the old
+object's name and schema (even if the table was renamed or the object was
+renamed or moved since) and its statistics target (`ALTER STATISTICS ... SET
+STATISTICS`); its kinds come from the current `pg_refstats.kinds`, not from
+the old object. Objects created by hand are left alone, and so are objects on
+temporary tables, which carry no mark: they are created again, with three
+columns, the next time a session creates the table.
+
+`ANALYZE` is required after an upgrade. Replacing an object drops its data,
+the planner ignores the new object until it has data, and autovacuum may not
+analyze a large, rarely modified table for a long time: until then the pair
+has no extended statistics at all.
+
+Until the extension is updated, the 1.0 functions keep working with the new
+library: `pg_refstats_pairs()` returns two columns and `pg_refstats_build()`
+takes no upgrade option. The automatic mode does not depend on the SQL
+interface and creates three-column objects either way.
 
 ## Costs
 
@@ -274,7 +395,8 @@ objects, drop them (`pg_refstats_remove()`) and build them again
 make USE_PGXS=1 installcheck
 ```
 
-runs the regression tests (`sql/`) and the isolation test (`specs/`).
+runs the regression tests (`sql/`; composite-type attributes and the upgrade
+are in `composite.sql`) and the isolation test (`specs/`).
 
 ## License
 
