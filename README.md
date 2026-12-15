@@ -171,7 +171,12 @@ tables alone instead of adding regular catalog rows on top of it.
 - **Concurrent manual builds are serialized.** The check for existing objects
   happens under the `ShareUpdateExclusiveLock` that `CREATE STATISTICS` takes
   anyway, so two sessions building on one table never race (see the isolation
-  test).
+  test). A table that needs no new object is unlocked right away; see "Locks"
+  below for what stays locked.
+- **Restores look in the right place.** The module yields only an object in
+  the schema the `CREATE STATISTICS` creates in, and decides under the table
+  lock, so a concurrent `DROP STATISTICS` can't confuse it. `CREATE
+  STATISTICS IF NOT EXISTS` keeps the existing object, as for any other.
 - **Rolled-back tables are forgotten.** Relations created inside a
   subtransaction that is rolled back are dropped from the list of pending
   work, so their OIDs can't be picked up later.
@@ -231,6 +236,37 @@ Run `ANALYZE` after building: a new statistics object has no data, and the
 planner ignores an object without data. Autovacuum analyzes a table only
 after enough of it has changed, which for a large, rarely modified table may
 take a very long time.
+
+### Locks
+
+`pg_refstats_build_all()` and `pg_refstats_remove()` each run in one
+transaction. Every table that gets an object (or loses one) stays locked with
+`ShareUpdateExclusiveLock` until commit, along with an `AccessShareLock` for a
+table that got an object; tables that need nothing are unlocked right away.
+These locks go to the shared lock table, which holds about
+`max_locks_per_transaction × (max_connections + max_prepared_transactions)`
+entries for all sessions together. On a large database, a first build or a
+full remove can exceed that and fail with "out of shared memory", rolling
+everything back. Either raise `max_locks_per_transaction` (a restart is
+needed) or work in batches that commit, for example:
+
+```sql
+DO $$
+DECLARE r regclass;
+BEGIN
+  FOR r IN SELECT c.oid::regclass FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE c.relkind IN ('r', 'p')
+             AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+             AND n.nspname NOT LIKE 'pg\_toast%'
+             AND c.relpersistence <> 't'
+             AND pg_has_role(c.relowner, 'USAGE')
+  LOOP
+    PERFORM pg_refstats_build(r);
+    COMMIT;
+  END LOOP;
+END $$;
+```
 
 Example:
 
@@ -342,11 +378,23 @@ table for a long time: until then the pair has no extended statistics at all.
 `pg_refstats_remove()` touches only objects that carry the module's comment.
 Objects made by hand stay, and so do objects on temporary tables, which carry
 no mark: they are created again the next time a session creates the table.
+See "Locks" above for running this on a large database.
+
+If a type column is changed away from `bytea` (`ALTER TABLE ... ALTER COLUMN
+... TYPE`), the three-column object no longer matches the pair, and a later
+build adds a two-column object next to it. Drop the old object by hand.
 
 The SQL interface of the extension is version 1.0 and has no update script.
 If an older build of the extension is installed, drop the extension (which
 drops the module's objects on permanent tables), install the new library,
-restart, create the extension again, and rebuild as above.
+restart, create the extension again, and rebuild as above. This applies in
+particular to a database with the interim version 1.1 (it declared
+`pg_refstats_build()` and `pg_refstats_build_all()` with an `upgrade` flag,
+which the library now refuses with an error) and to any database created
+with a pre-final 1.0 script: drop and create the extension, do not try to
+update it. `make install` does not remove files of earlier builds: if
+`$(pg_config --sharedir)/extension/pg_refstats--1.0--1.1.sql` exists, delete
+it by hand.
 
 ## Costs
 

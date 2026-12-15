@@ -337,9 +337,10 @@ free_ref_pairs(List *pairs)
  * have been created by hand, by a script, or restored from a dump.
  *
  * For a pair with a type column, an object on the two reference columns alone
- * counts too: the module itself creates one when the type column is added
- * after the pair was complete, and it may have been created by hand.  The
- * module never drops statistics to change their column set; see the README.
+ * counts too: the module creates one while the pair has no type column yet
+ * and keeps it when the type column is added later, and it may also have
+ * been created by hand.  The module never drops statistics to change their
+ * column set; see the README.
  */
 static bool
 pair_has_statistics(Relation rel, RefPair *pair)
@@ -608,8 +609,25 @@ process_relation(Oid relid, bool forced, bool temp_ok)
 	SetUserIdAndSecContext(save_userid, save_sec_context);
 	free_ref_pairs(pairs);
 
-	/* Locks are kept until the end of the transaction */
-	relation_close(rel, NoLock);
+	if (created > 0)
+	{
+		/* Catalog changes were made: keep the locks to the end of transaction */
+		relation_close(rel, NoLock);
+	}
+	else
+	{
+		/*
+		 * Nothing was changed under the locks, and nothing later relies on
+		 * them: release them right away.  pg_refstats_build_all() runs over
+		 * every table of the database in one transaction, and keeping two
+		 * locks per table with a pair would exhaust the shared lock table on
+		 * a large database.  Only our own acquisitions are released: a lock
+		 * the transaction held before (say, on a table it has just created)
+		 * stays.
+		 */
+		UnlockRelationOid(relid, ShareUpdateExclusiveLock);
+		relation_close(rel, AccessShareLock);
+	}
 	return created;
 }
 
@@ -719,11 +737,24 @@ process_relation_safely(Oid relid, bool temp_ok)
 static void
 refstats_xact_callback(XactEvent event, void *arg)
 {
-	if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT)
+	/*
+	 * The list is normally emptied after each utility command.  Relations
+	 * created outside of one leave entries behind: never let them reach the
+	 * next transaction.
+	 */
+	switch (event)
 	{
-		/* The list lives in TopMemoryContext: free it explicitly */
-		list_free_deep(candidates);
-		candidates = NIL;
+		case XACT_EVENT_COMMIT:
+		case XACT_EVENT_PARALLEL_COMMIT:
+		case XACT_EVENT_PREPARE:
+		case XACT_EVENT_ABORT:
+		case XACT_EVENT_PARALLEL_ABORT:
+			/* The list lives in TopMemoryContext: free it explicitly */
+			list_free_deep(candidates);
+			candidates = NIL;
+			break;
+		default:
+			break;
 	}
 }
 
@@ -814,8 +845,13 @@ refstats_object_access(ObjectAccessType access, Oid classId, Oid objectId,
  * "The same columns" means: both our object and the explicit definition are
  * on one reference pair of the table, each either on the two reference
  * columns alone or on them and the pair's type column.  A dump taken with an
- * earlier version has an object on the two reference columns of a composite
+ * earlier build has an object on the two reference columns of a composite
  * pair, while the module now creates one that covers the type column too.
+ *
+ * Only an object in the namespace the statement creates in is considered,
+ * and everything is decided under the lock CREATE STATISTICS takes anyway,
+ * so a concurrent DROP STATISTICS can't remove the object between the checks
+ * and the drop.
  */
 static void
 yield_to_explicit_statistics(CreateStatsStmt *stmt)
@@ -834,20 +870,53 @@ yield_to_explicit_statistics(CreateStatsStmt *stmt)
 	int			nkeys;
 	Relation	rel;
 	List	   *pairs;
+	Oid			nspid;
+	char	   *statname;
 
-	if (stmt->defnames == NIL || list_length(stmt->relations) != 1 ||
+	/* IF NOT EXISTS keeps the existing object: nothing to yield */
+	if (stmt->defnames == NIL || stmt->if_not_exists ||
+		list_length(stmt->relations) != 1 ||
 		list_length(stmt->exprs) < 2 || list_length(stmt->exprs) > 3)
-		return;
-
-	statoid = get_statistics_object_oid(stmt->defnames, true);
-	if (!OidIsValid(statoid) || !is_our_statistics(statoid))
 		return;
 
 	rv = (RangeVar *) linitial(stmt->relations);
 	if (!IsA(rv, RangeVar))
 		return;
-	relid = RangeVarGetRelid(rv, NoLock, true);
+
+	/*
+	 * The namespace and name CREATE STATISTICS is going to use.  A cheap
+	 * check first, without any lock: most statements have nothing to do with
+	 * our objects.
+	 */
+	nspid = QualifiedNameGetCreationNamespace(stmt->defnames, &statname);
+	statoid = GetSysCacheOid2(STATEXTNAMENSP, Anum_pg_statistic_ext_oid,
+							  CStringGetDatum(statname),
+							  ObjectIdGetDatum(nspid));
+	if (!OidIsValid(statoid) || !is_our_statistics(statoid))
+		return;
+
+	/*
+	 * Take the lock CREATE STATISTICS is going to take anyway (and DROP
+	 * STATISTICS takes too); it is kept until the end of the transaction.
+	 * Acquiring it processes pending invalidations: look everything up again
+	 * after it.
+	 */
+	relid = RangeVarGetRelid(rv, ShareUpdateExclusiveLock, true);
 	if (!OidIsValid(relid))
+		return;
+	statoid = GetSysCacheOid2(STATEXTNAMENSP, Anum_pg_statistic_ext_oid,
+							  CStringGetDatum(statname),
+							  ObjectIdGetDatum(nspid));
+	if (!OidIsValid(statoid) || !is_our_statistics(statoid))
+		return;
+
+	/*
+	 * Only the table owner may replace the object.  Anyone else's CREATE
+	 * STATISTICS would fail on the privilege check anyway; don't drop
+	 * anything on their behalf, even inside a transaction that is going to
+	 * roll back.
+	 */
+	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
 		return;
 
 	foreach(lc, stmt->exprs)
@@ -878,23 +947,8 @@ yield_to_explicit_statistics(CreateStatsStmt *stmt)
 		keys[i] = form->stxkeys.values[i];
 	ReleaseSysCache(tup);
 
-	/*
-	 * Only the table owner may replace the object.  Anyone else's CREATE
-	 * STATISTICS would fail on the privilege check anyway; don't drop
-	 * anything on their behalf, even inside a transaction that is going to
-	 * roll back.
-	 */
-	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
-		return;
-
-	/*
-	 * Both column sets must belong to the same reference pair.  Take the lock
-	 * CREATE STATISTICS is going to take anyway; it is kept until the end of
-	 * the transaction.
-	 */
-	rel = try_relation_open(relid, ShareUpdateExclusiveLock);
-	if (rel == NULL)
-		return;
+	/* Both column sets must belong to the same reference pair */
+	rel = relation_open(relid, NoLock);
 	pairs = find_ref_pairs(rel);
 	foreach(lc, pairs)
 	{
@@ -993,8 +1047,21 @@ Datum
 pg_refstats_build(PG_FUNCTION_ARGS)
 {
 	Oid			relid = PG_GETARG_OID(0);
-	char		relkind = get_rel_relkind(relid);
+	char		relkind;
 
+	/*
+	 * An interim build of the SQL script declared pg_refstats_build(regclass,
+	 * boolean) and pg_refstats_build_all(boolean) on top of this function.
+	 * Refuse them instead of silently ignoring the flag.
+	 */
+	if (PG_NARGS() > 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("%s: the upgrade argument is not supported", MODULE_NAME),
+				 errdetail("The database has the SQL interface of an interim build of the extension."),
+				 errhint("Drop and create the extension again, then run pg_refstats_remove(), pg_refstats_build_all() and ANALYZE.")));
+
+	relkind = get_rel_relkind(relid);
 	if (relkind == '\0')
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_TABLE),

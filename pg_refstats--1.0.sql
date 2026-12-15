@@ -28,8 +28,10 @@ LANGUAGE C STRICT VOLATILE;
 
 --
 -- Run pg_refstats_build() over all user tables of the database the caller
--- owns (permanent ones; temporary tables of the current session too).  Returns the number of
--- objects created.
+-- owns (permanent ones; temporary tables of the current session too).
+-- Returns the number of objects created.  Runs in one transaction: every
+-- table that gets an object stays locked (ShareUpdateExclusiveLock) until
+-- commit.
 --
 CREATE FUNCTION pg_refstats_build_all()
 RETURNS integer AS $$
@@ -61,7 +63,8 @@ CREATE VIEW pg_refstats_objects AS
 
 --
 -- Drop all statistics objects created by the module on permanent tables.
--- Returns the number of dropped objects.
+-- Returns the number of dropped objects.  DROP STATISTICS locks each table
+-- (ShareUpdateExclusiveLock) until commit.
 --
 CREATE FUNCTION pg_refstats_remove()
 RETURNS integer AS $$

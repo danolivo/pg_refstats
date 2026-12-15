@@ -220,6 +220,58 @@ SELECT stxname, stxkeys FROM pg_statistic_ext WHERE stxrelid = 'tt_d'::regclass;
 DROP TABLE d1, tt_d;
 SELECT count(*) FROM pg_statistic_ext WHERE stxname LIKE 'd1%' OR stxname LIKE 'tt_d%';
 
+--
+-- Locks: a table that needs no new object is not kept locked; one that gets
+-- an object stays locked until commit
+--
+CREATE TABLE lk1 (atref bytea, arref bytea);
+SET pg_refstats.enable = off;
+CREATE TABLE lk2 (btref bytea, brref bytea);
+RESET pg_refstats.enable;
+BEGIN;
+SELECT pg_refstats_build('lk1') AS lk1, pg_refstats_build('lk2') AS lk2;
+SELECT relation::regclass, mode FROM pg_locks
+WHERE pid = pg_backend_pid() AND locktype = 'relation'
+  AND relation IN ('lk1'::regclass, 'lk2'::regclass) ORDER BY 1, 2;
+COMMIT;
+BEGIN;
+SELECT pg_refstats_build_all();
+SELECT count(*) FROM pg_locks
+WHERE pid = pg_backend_pid() AND locktype = 'relation'
+  AND mode = 'ShareUpdateExclusiveLock';
+COMMIT;
+DROP TABLE lk1, lk2;
+
+--
+-- Restore yield looks only in the namespace the statement creates in: a
+-- statement that creates an object of the same name in another schema
+-- leaves ours alone
+--
+CREATE SCHEMA y_a;
+CREATE SCHEMA y_b;
+CREATE TABLE y_a.y1 (_fld23_rtref bytea, _fld23_rrref bytea);
+SET search_path = y_b, y_a, public;
+CREATE STATISTICS y1_fld23_refstat ON _fld23_rtref, _fld23_rrref FROM y_a.y1;
+RESET search_path;
+SELECT stxnamespace::regnamespace AS schema, stxname,
+       obj_description(oid, 'pg_statistic_ext') IS NOT NULL AS ours
+FROM pg_statistic_ext WHERE stxrelid = 'y_a.y1'::regclass ORDER BY 1;
+-- IF NOT EXISTS keeps our object, as it keeps any existing one
+CREATE TABLE r7 (_fld24_rtref bytea, _fld24_rrref bytea);
+CREATE STATISTICS IF NOT EXISTS public.r7_fld24_refstat (ndistinct) ON _fld24_rtref, _fld24_rrref FROM public.r7;
+SELECT statname, kinds FROM pg_refstats_objects WHERE rel = 'r7'::regclass;
+DROP TABLE r7;
+DROP SCHEMA y_a, y_b CASCADE;
+
+--
+-- The SQL interface of an interim build declared pg_refstats_build() with an
+-- upgrade flag on the same C function: it is refused
+--
+CREATE FUNCTION refstats_interim_build(regclass, boolean) RETURNS integer
+AS '$libdir/pg_refstats', 'pg_refstats_build' LANGUAGE C STRICT;
+SELECT refstats_interim_build('c_case', true);
+DROP FUNCTION refstats_interim_build(regclass, boolean);
+
 -- The extension's functions
 SELECT p.proname, pg_get_function_arguments(p.oid) AS args
 FROM pg_proc p JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
