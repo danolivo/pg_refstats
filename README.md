@@ -178,8 +178,13 @@ tables alone instead of adding regular catalog rows on top of it.
   temporary schema or raising errors of its own: core reports those). It
   locks the object and then the table, in the order `DROP STATISTICS` does,
   and checks everything again under the locks, so a concurrent `DROP`,
-  `COMMENT ON` or `ALTER STATISTICS` neither confuses it nor deadlocks with
-  it (see the isolation test). `CREATE STATISTICS IF NOT EXISTS` keeps the
+  `COMMENT ON` or `ALTER STATISTICS` can't confuse it (see the isolation
+  test). Core itself has no single lock order for a table and its statistics
+  object: `DROP TABLE`, `ALTER TABLE ... DROP COLUMN` and `ALTER COLUMN TYPE`
+  lock the table first, so a restore's `CREATE STATISTICS` racing one of them
+  on the same table can end in a deadlock error. This path only runs for a
+  `CREATE STATISTICS` that names one of the module's objects, i.e. during a
+  restore. `CREATE STATISTICS IF NOT EXISTS` keeps the
   existing object, as for any other.
 - **Rolled-back tables are forgotten.** Relations created inside a
   subtransaction that is rolled back are dropped from the list of pending

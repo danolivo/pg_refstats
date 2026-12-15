@@ -910,8 +910,11 @@ statistics_creation_namespace(List *defnames, char **objname)
  * Only an object in the namespace the statement creates in is considered.
  * Locks are taken in the order DROP STATISTICS takes them: the statistics
  * object first, then its table.  Everything is checked again under them, so
- * a concurrent DROP or COMMENT can neither remove the object between the
- * checks and the drop nor deadlock with us.
+ * a concurrent DROP or COMMENT can't remove the object between the checks
+ * and the drop.  DROP TABLE and ALTER TABLE DROP COLUMN / ALTER COLUMN TYPE
+ * lock the table first, so racing one of them on the same table can still
+ * deadlock; this path runs only for a CREATE STATISTICS naming our object,
+ * i.e. during a restore.
  *
  * The table is looked up here separately from core's own lookup that
  * follows.  With an unqualified table name and a concurrent change of the
