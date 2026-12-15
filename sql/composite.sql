@@ -222,7 +222,7 @@ SELECT count(*) FROM pg_statistic_ext WHERE stxname LIKE 'd1%' OR stxname LIKE '
 
 --
 -- Locks: a table that needs no new object is not kept locked; one that gets
--- an object stays locked until commit
+-- an object keeps only its ShareUpdateExclusiveLock until commit
 --
 CREATE TABLE lk1 (atref bytea, arref bytea);
 SET pg_refstats.enable = off;
@@ -238,7 +238,9 @@ BEGIN;
 SELECT pg_refstats_build_all();
 SELECT count(*) FROM pg_locks
 WHERE pid = pg_backend_pid() AND locktype = 'relation'
-  AND mode = 'ShareUpdateExclusiveLock';
+  AND mode IN ('ShareUpdateExclusiveLock', 'AccessShareLock')
+  AND relation IN (SELECT oid FROM pg_class
+                   WHERE relnamespace = 'public'::regnamespace);
 COMMIT;
 DROP TABLE lk1, lk2;
 
@@ -256,6 +258,10 @@ RESET search_path;
 SELECT stxnamespace::regnamespace AS schema, stxname,
        obj_description(oid, 'pg_statistic_ext') IS NOT NULL AS ours
 FROM pg_statistic_ext WHERE stxrelid = 'y_a.y1'::regclass ORDER BY 1;
+-- The module raises no errors of its own there: core reports what is wrong,
+-- in its own order (the table first)
+CREATE STATISTICS no_such_schema.s1 ON a, b FROM no_such_table;
+CREATE STATISTICS no_such_schema.s1 ON _fld23_rtref, _fld23_rrref FROM y_a.y1;
 -- IF NOT EXISTS keeps our object, as it keeps any existing one
 CREATE TABLE r7 (_fld24_rtref bytea, _fld24_rrref bytea);
 CREATE STATISTICS IF NOT EXISTS public.r7_fld24_refstat (ndistinct) ON _fld24_rtref, _fld24_rrref FROM public.r7;

@@ -1,4 +1,4 @@
-Parsed test spec with 2 sessions
+Parsed test spec with 3 sessions
 
 starting permutation: s1b s1build s2build s1c s2list
 step s1b: BEGIN;
@@ -23,6 +23,17 @@ race_x_refstat
 (1 row)
 
 
+starting permutation: s1b s1build2 s2analyze s1c
+step s1b: BEGIN;
+step s1build2: SELECT pg_refstats_build('race2');
+pg_refstats_build
+-----------------
+                0
+(1 row)
+
+step s2analyze: ANALYZE race2;
+step s1c: COMMIT;
+
 starting permutation: s1b s1drop s2create s1c s2list2
 step s1b: BEGIN;
 step s1drop: DROP STATISTICS race2_z_refstat;
@@ -34,4 +45,32 @@ stxname        |stxkind|comment
 ---------------+-------+-------
 race2_z_refstat|{m}    |       
 (1 row)
+
+
+starting permutation: s1b s1comment s2create s1analyze s1c s2list2
+step s1b: BEGIN;
+step s1comment: COMMENT ON STATISTICS race2_z_refstat IS 'pg_refstats - reference pair statistics';
+step s2create: CREATE STATISTICS race2_z_refstat (mcv) ON ztref, zrref FROM race2; <waiting ...>
+step s1analyze: ANALYZE race2;
+step s1c: COMMIT;
+step s2create: <... completed>
+step s2list2: SELECT stxname, stxkind, obj_description(oid, 'pg_statistic_ext') AS comment FROM pg_statistic_ext WHERE stxrelid = 'race2'::regclass;
+stxname        |stxkind|comment
+---------------+-------+-------
+race2_z_refstat|{m}    |       
+(1 row)
+
+
+starting permutation: s3b s3lock s2create s1drop s3c s2list2
+step s3b: BEGIN;
+step s3lock: LOCK race2 IN SHARE UPDATE EXCLUSIVE MODE;
+step s2create: CREATE STATISTICS race2_z_refstat (mcv) ON ztref, zrref FROM race2; <waiting ...>
+step s1drop: DROP STATISTICS race2_z_refstat; <waiting ...>
+step s3c: COMMIT;
+step s2create: <... completed>
+step s1drop: <... completed>
+step s2list2: SELECT stxname, stxkind, obj_description(oid, 'pg_statistic_ext') AS comment FROM pg_statistic_ext WHERE stxrelid = 'race2'::regclass;
+stxname|stxkind|comment
+-------+-------+-------
+(0 rows)
 

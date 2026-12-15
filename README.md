@@ -174,9 +174,13 @@ tables alone instead of adding regular catalog rows on top of it.
   test). A table that needs no new object is unlocked right away; see "Locks"
   below for what stays locked.
 - **Restores look in the right place.** The module yields only an object in
-  the schema the `CREATE STATISTICS` creates in, and decides under the table
-  lock, so a concurrent `DROP STATISTICS` can't confuse it. `CREATE
-  STATISTICS IF NOT EXISTS` keeps the existing object, as for any other.
+  the schema the `CREATE STATISTICS` creates in (resolved without creating a
+  temporary schema or raising errors of its own: core reports those). It
+  locks the object and then the table, in the order `DROP STATISTICS` does,
+  and checks everything again under the locks, so a concurrent `DROP`,
+  `COMMENT ON` or `ALTER STATISTICS` neither confuses it nor deadlocks with
+  it (see the isolation test). `CREATE STATISTICS IF NOT EXISTS` keeps the
+  existing object, as for any other.
 - **Rolled-back tables are forgotten.** Relations created inside a
   subtransaction that is rolled back are dropped from the list of pending
   work, so their OIDs can't be picked up later.
@@ -241,9 +245,9 @@ take a very long time.
 
 `pg_refstats_build_all()` and `pg_refstats_remove()` each run in one
 transaction. Every table that gets an object (or loses one) stays locked with
-`ShareUpdateExclusiveLock` until commit, along with an `AccessShareLock` for a
-table that got an object; tables that need nothing are unlocked right away.
-These locks go to the shared lock table, which holds about
+`ShareUpdateExclusiveLock` until commit; tables that need nothing are unlocked
+right away. This lock mode never takes the fast path: each one is an entry in
+the shared lock table, which holds about
 `max_locks_per_transaction × (max_connections + max_prepared_transactions)`
 entries for all sessions together. On a large database, a first build or a
 full remove can exceed that and fail with "out of shared memory", rolling
@@ -390,7 +394,9 @@ drops the module's objects on permanent tables), install the new library,
 restart, create the extension again, and rebuild as above. This applies in
 particular to a database with the interim version 1.1 (it declared
 `pg_refstats_build()` and `pg_refstats_build_all()` with an `upgrade` flag,
-which the library now refuses with an error) and to any database created
+which the library now refuses with an error; those declarations are STRICT,
+so a call with a NULL flag returns NULL without reaching the library and
+without an error) and to any database created
 with a pre-final 1.0 script: drop and create the extension, do not try to
 update it. `make install` does not remove files of earlier builds: if
 `$(pg_config --sharedir)/extension/pg_refstats--1.0--1.1.sql` exists, delete

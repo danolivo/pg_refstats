@@ -589,8 +589,8 @@ process_relation(Oid relid, bool forced, bool temp_ok)
 	 * existing objects.  It conflicts with itself, so two sessions running
 	 * pg_refstats_build() on one table are serialized, and the second one
 	 * sees the objects of the first (acquiring the lock processes pending
-	 * invalidations).  A no-op for a table this transaction has just created
-	 * or altered: it already holds AccessExclusiveLock.
+	 * invalidations).  It never waits for a table this transaction has just
+	 * created or altered, which it already holds in AccessExclusiveLock.
 	 */
 	LockRelationOid(relid, ShareUpdateExclusiveLock);
 
@@ -609,25 +609,20 @@ process_relation(Oid relid, bool forced, bool temp_ok)
 	SetUserIdAndSecContext(save_userid, save_sec_context);
 	free_ref_pairs(pairs);
 
-	if (created > 0)
-	{
-		/* Catalog changes were made: keep the locks to the end of transaction */
-		relation_close(rel, NoLock);
-	}
-	else
-	{
-		/*
-		 * Nothing was changed under the locks, and nothing later relies on
-		 * them: release them right away.  pg_refstats_build_all() runs over
-		 * every table of the database in one transaction, and keeping two
-		 * locks per table with a pair would exhaust the shared lock table on
-		 * a large database.  Only our own acquisitions are released: a lock
-		 * the transaction held before (say, on a table it has just created)
-		 * stays.
-		 */
+	/*
+	 * Keep the ShareUpdateExclusiveLock only where catalog changes were made
+	 * (CREATE STATISTICS keeps its own anyway).  Otherwise nothing was
+	 * changed under it and nothing later relies on it: release it right
+	 * away.  pg_refstats_build_all() runs over every table of the database in
+	 * one transaction, and this lock never takes the fast path: keeping it
+	 * for every table with a pair would exhaust the shared lock table on a
+	 * large database.  The AccessShareLock is not needed after this point in
+	 * either case.  Only our own acquisitions are released: a lock the
+	 * transaction held before (say, on a table it has just created) stays.
+	 */
+	if (created == 0)
 		UnlockRelationOid(relid, ShareUpdateExclusiveLock);
-		relation_close(rel, AccessShareLock);
-	}
+	relation_close(rel, AccessShareLock);
 	return created;
 }
 
@@ -836,6 +831,70 @@ refstats_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 }
 
 /*
+ * The namespace a CREATE STATISTICS with these names will create its object
+ * in, resolved the way core does it, but without side effects and without
+ * errors: no temporary namespace is created, a missing schema is not
+ * reported.  Returns InvalidOid if there is none (core will report it, or
+ * create a new temporary namespace, where none of our objects can be).
+ */
+static Oid
+statistics_creation_namespace(List *defnames, char **objname)
+{
+	char	   *schemaname;
+	Oid			tempnsp;
+	Oid			temptoastnsp;
+	List	   *path;
+	Oid			result = InvalidOid;
+
+	DeconstructQualifiedName(defnames, &schemaname, objname);
+	GetTempNamespaceState(&tempnsp, &temptoastnsp);
+
+	if (schemaname != NULL)
+	{
+		if (strcmp(schemaname, "pg_temp") == 0)
+			return tempnsp;
+		return get_namespace_oid(schemaname, true);
+	}
+
+	/*
+	 * Without a temporary namespace, a search path that lists pg_temp before
+	 * any existing schema makes core create one and put the object there.
+	 * Telling that case apart takes the search path logic of namespace.c:
+	 * just don't yield when the session has no temporary namespace and the
+	 * path mentions pg_temp at all.
+	 */
+	if (!OidIsValid(tempnsp))
+	{
+		char	   *raw = pstrdup(namespace_search_path);
+		List	   *elems;
+		ListCell   *lc;
+		bool		mentions_temp = false;
+
+		if (!SplitIdentifierString(raw, ',', &elems))
+			mentions_temp = true;	/* can't tell: be safe */
+		else
+		{
+			foreach(lc, elems)
+			{
+				if (strcmp((char *) lfirst(lc), "pg_temp") == 0)
+					mentions_temp = true;
+			}
+		}
+		list_free(elems);
+		pfree(raw);
+		if (mentions_temp)
+			return InvalidOid;
+	}
+
+	/* The creation namespace is the first one of the explicit path */
+	path = fetch_search_path(false);
+	if (path != NIL)
+		result = linitial_oid(path);
+	list_free(path);
+	return result;
+}
+
+/*
  * CREATE STATISTICS with the name of an object we created ourselves, on the
  * same table and the same columns.  This is what a restore from pg_dump does:
  * CREATE TABLE fires the module, then the dump recreates the original object
@@ -848,10 +907,16 @@ refstats_object_access(ObjectAccessType access, Oid classId, Oid objectId,
  * earlier build has an object on the two reference columns of a composite
  * pair, while the module now creates one that covers the type column too.
  *
- * Only an object in the namespace the statement creates in is considered,
- * and everything is decided under the lock CREATE STATISTICS takes anyway,
- * so a concurrent DROP STATISTICS can't remove the object between the checks
- * and the drop.
+ * Only an object in the namespace the statement creates in is considered.
+ * Locks are taken in the order DROP STATISTICS takes them: the statistics
+ * object first, then its table.  Everything is checked again under them, so
+ * a concurrent DROP or COMMENT can neither remove the object between the
+ * checks and the drop nor deadlock with us.
+ *
+ * The table is looked up here separately from core's own lookup that
+ * follows.  With an unqualified table name and a concurrent change of the
+ * search path's contents the two could differ; then the object's table no
+ * longer matches and nothing is dropped.  Restores qualify all names.
  */
 static void
 yield_to_explicit_statistics(CreateStatsStmt *stmt)
@@ -888,7 +953,9 @@ yield_to_explicit_statistics(CreateStatsStmt *stmt)
 	 * check first, without any lock: most statements have nothing to do with
 	 * our objects.
 	 */
-	nspid = QualifiedNameGetCreationNamespace(stmt->defnames, &statname);
+	nspid = statistics_creation_namespace(stmt->defnames, &statname);
+	if (!OidIsValid(nspid))
+		return;
 	statoid = GetSysCacheOid2(STATEXTNAMENSP, Anum_pg_statistic_ext_oid,
 							  CStringGetDatum(statname),
 							  ObjectIdGetDatum(nspid));
@@ -896,19 +963,31 @@ yield_to_explicit_statistics(CreateStatsStmt *stmt)
 		return;
 
 	/*
-	 * Take the lock CREATE STATISTICS is going to take anyway (and DROP
-	 * STATISTICS takes too); it is kept until the end of the transaction.
-	 * Acquiring it processes pending invalidations: look everything up again
-	 * after it.
+	 * Lock the object as DROP STATISTICS does (it takes this lock before the
+	 * table lock), then make sure it is still the same object of ours:
+	 * acquiring the lock processes pending invalidations.
+	 */
+	LockDatabaseObject(StatisticExtRelationId, statoid, 0, AccessExclusiveLock);
+	if (!SearchSysCacheExists1(STATEXTOID, ObjectIdGetDatum(statoid)) ||
+		GetSysCacheOid2(STATEXTNAMENSP, Anum_pg_statistic_ext_oid,
+						CStringGetDatum(statname),
+						ObjectIdGetDatum(nspid)) != statoid ||
+		!is_our_statistics(statoid))
+	{
+		UnlockDatabaseObject(StatisticExtRelationId, statoid, 0, AccessExclusiveLock);
+		return;
+	}
+
+	/*
+	 * Then the table, with the lock CREATE STATISTICS is going to take anyway;
+	 * it is kept until the end of the transaction.
 	 */
 	relid = RangeVarGetRelid(rv, ShareUpdateExclusiveLock, true);
 	if (!OidIsValid(relid))
+	{
+		UnlockDatabaseObject(StatisticExtRelationId, statoid, 0, AccessExclusiveLock);
 		return;
-	statoid = GetSysCacheOid2(STATEXTNAMENSP, Anum_pg_statistic_ext_oid,
-							  CStringGetDatum(statname),
-							  ObjectIdGetDatum(nspid));
-	if (!OidIsValid(statoid) || !is_our_statistics(statoid))
-		return;
+	}
 
 	/*
 	 * Only the table owner may replace the object.  Anyone else's CREATE
@@ -917,7 +996,7 @@ yield_to_explicit_statistics(CreateStatsStmt *stmt)
 	 * roll back.
 	 */
 	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
-		return;
+		goto release;
 
 	foreach(lc, stmt->exprs)
 	{
@@ -925,23 +1004,23 @@ yield_to_explicit_statistics(CreateStatsStmt *stmt)
 		AttrNumber	attnum;
 
 		if (selem->name == NULL)
-			return;
+			goto release;
 		attnum = get_attnum(relid, selem->name);
 		if (!AttributeNumberIsValid(attnum))
-			return;
+			goto release;
 		cols[ncols++] = attnum;
 	}
 
 	tup = SearchSysCache1(STATEXTOID, ObjectIdGetDatum(statoid));
 	if (!HeapTupleIsValid(tup))
-		return;
+		goto release;
 	form = (Form_pg_statistic_ext) GETSTRUCT(tup);
 	(void) SysCacheGetAttr(STATEXTOID, tup, Anum_pg_statistic_ext_stxexprs, &isnull);
 	nkeys = form->stxkeys.dim1;
 	if (form->stxrelid != relid || !isnull || nkeys < 2 || nkeys > 3)
 	{
 		ReleaseSysCache(tup);
-		return;
+		goto release;
 	}
 	for (int i = 0; i < nkeys; i++)
 		keys[i] = form->stxkeys.values[i];
@@ -979,7 +1058,12 @@ yield_to_explicit_statistics(CreateStatsStmt *stmt)
 		CommandCounterIncrement();
 		elog(DEBUG1, "%s: replaced automatic statistics object by an explicit one",
 			 MODULE_NAME);
+		return;
 	}
+
+release:
+	/* Nothing changed: the object lock is not needed any more */
+	UnlockDatabaseObject(StatisticExtRelationId, statoid, 0, AccessExclusiveLock);
 }
 
 static void
