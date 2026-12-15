@@ -109,8 +109,8 @@ Everything that creates a table is covered: `CREATE TABLE`, `CREATE TABLE AS`,
 If the type column is added before the pair is complete, or in the same
 command as the column that completes it, the object covers all three columns.
 If it is added later, when the pair already has its two-column object, that
-object stays as it is: automatic mode never drops statistics. Replace it with
-an upgrade, see below.
+object stays as it is: the module never drops statistics. See "Changing the
+column set of existing objects" below.
 
 `ALTER TABLE DROP COLUMN` is covered too. A statistics object depends on each
 of its columns, so dropping the type column of a composite pair drops the
@@ -149,21 +149,20 @@ tables alone instead of adding regular catalog rows on top of it.
 - **No duplicates.** A pair that already has a statistics object on exactly
   its columns (created by hand, by a script, restored from a dump) is skipped.
   A composite pair with a type column is also skipped when it has an object on
-  the two reference columns alone; only an explicit upgrade replaces the
-  module's own object of that kind (if there are several such objects, the
-  module's own one is chosen). A name that is taken gets a numeric suffix
+  the two reference columns alone. A name that is taken gets a numeric suffix
   (`..._refstat1`).
 - **Restores are clean.** pg_dump dumps the objects with the tables. On
   restore with the module loaded, `CREATE TABLE` creates an object first, and
   then the dump's `CREATE STATISTICS` arrives with the same name. If that name
   belongs to an object the module created on the same columns, the module
   drops its own object and lets the explicit definition win, so the restore
-  runs without errors and ends exactly as dumped. A dump taken with version
-  1.0 has two-column objects on composite pairs where the module now creates
-  three-column ones, so either shape counts as the same columns here: the
-  pair's two reference columns, or those and the pair's type column. Such a
-  dump restores cleanly too (and can be upgraded afterwards). Any other column
-  list under that name is a conflict, as before. User objects are never
+  runs without errors and ends exactly as dumped. A dump taken with an
+  earlier build of the module has two-column objects on composite pairs where
+  the module now creates three-column ones, so either shape counts as the
+  same columns here: the pair's two reference columns, or those and the
+  pair's type column. Such a dump restores cleanly too (rebuild afterwards to
+  get three-column objects, see below). Any other column list under that name
+  is a conflict, as before. User objects are never
   touched.
 - **Runs as the table owner**, in a security-restricted operation with local
   GUC changes, like index builds do. Only the table owner may call
@@ -317,63 +316,37 @@ objects, drop them (`pg_refstats_remove()`) and build them again
 |---|---|
 | `pg_refstats_pairs(regclass)` | reference pairs the module recognizes in a table: `tref`, `rref`, and `type` (the type column of a composite pair, NULL if there is none) |
 | `pg_refstats_build(regclass)` | create statistics on all pairs of a table, regardless of the settings; returns the number created |
-| `pg_refstats_build(regclass, upgrade boolean)` | the same; with `upgrade => true`, also replace the module's two-column objects on composite pairs that have a type column (replacements count as created) |
-| `pg_refstats_build_all()`, `pg_refstats_build_all(upgrade boolean)` | the same for all user tables (and the session's temporary ones) |
+| `pg_refstats_build_all()` | the same for all user tables (and the session's temporary ones) |
 | `pg_refstats_objects` | statistics objects the module created on permanent tables; `columns` lists the type column where the object has one |
 | `pg_refstats_remove()` | drop them; returns the number dropped |
 
-## Upgrading from version 1.0
+## Changing the column set of existing objects
 
-Version 1.0 created composite-pair objects on `<x>_RTRef`/`<x>_RRRef` only.
-After installing the new library, update the SQL interface in every database
-that has the extension:
-
-```sql
-ALTER EXTENSION pg_refstats UPDATE TO '1.1';
-```
-
-The update keeps `pg_refstats_build(regclass)` and `pg_refstats_build_all()`
-as they are and adds variants with an `upgrade` flag. `pg_refstats_pairs()`
-gets a new result column, so it is dropped and created again: privileges
-granted on it are lost, and the update fails if a view or another object
-depends on it (drop that object first and create it again afterwards).
-
-Existing statistics objects are not changed by the update, and new tables get
-three-column objects right away. To bring the existing objects up to date,
-either replace just the composite ones:
+The module never drops or alters a statistics object to change its column
+set. A composite pair that already has an object on its two reference columns
+(created before the module covered type columns, created when the type column
+was added after the pair, or made by hand) keeps it, and neither the automatic
+mode nor `pg_refstats_build()` adds a three-column object next to it. The
+same holds for a changed `pg_refstats.kinds`. To rebuild everything the module
+created with the current rules and settings:
 
 ```sql
-SELECT pg_refstats_build_all(upgrade => true);  -- returns the number replaced or created
-ANALYZE;                                        -- required, see below
-```
-
-or rebuild everything the module created (this also applies a changed
-`pg_refstats.kinds` to all objects):
-
-```sql
-SELECT pg_refstats_remove();
+SELECT pg_refstats_remove();      -- drops the module's objects on permanent tables
 SELECT pg_refstats_build_all();
-ANALYZE;
+ANALYZE;                          -- required
 ```
 
-The upgrade replaces only objects that carry the module's comment, that is,
-objects the module created on permanent tables. The replacement keeps the old
-object's name and schema (even if the table was renamed or the object was
-renamed or moved since) and its statistics target (`ALTER STATISTICS ... SET
-STATISTICS`); its kinds come from the current `pg_refstats.kinds`, not from
-the old object. Objects created by hand are left alone, and so are objects on
-temporary tables, which carry no mark: they are created again, with three
-columns, the next time a session creates the table.
+`ANALYZE` is required here. A new object has no data, the planner ignores an
+object without data, and autovacuum may not analyze a large, rarely modified
+table for a long time: until then the pair has no extended statistics at all.
+`pg_refstats_remove()` touches only objects that carry the module's comment.
+Objects made by hand stay, and so do objects on temporary tables, which carry
+no mark: they are created again the next time a session creates the table.
 
-`ANALYZE` is required after an upgrade. Replacing an object drops its data,
-the planner ignores the new object until it has data, and autovacuum may not
-analyze a large, rarely modified table for a long time: until then the pair
-has no extended statistics at all.
-
-Until the extension is updated, the 1.0 functions keep working with the new
-library: `pg_refstats_pairs()` returns two columns and `pg_refstats_build()`
-takes no upgrade option. The automatic mode does not depend on the SQL
-interface and creates three-column objects either way.
+The SQL interface of the extension is version 1.0 and has no update script.
+If an older build of the extension is installed, drop the extension (which
+drops the module's objects on permanent tables), install the new library,
+restart, create the extension again, and rebuild as above.
 
 ## Costs
 
@@ -395,8 +368,8 @@ interface and creates three-column objects either way.
 make USE_PGXS=1 installcheck
 ```
 
-runs the regression tests (`sql/`; composite-type attributes and the upgrade
-are in `composite.sql`) and the isolation test (`specs/`).
+runs the regression tests (`sql/`; composite-type attributes are in
+`composite.sql`) and the isolation test (`specs/`).
 
 ## License
 

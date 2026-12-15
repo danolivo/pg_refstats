@@ -22,26 +22,3 @@ stxname
 race_x_refstat
 (1 row)
 
-
-starting permutation: s1b s1upgrade s2upgrade s1c s2list3
-step s1b: BEGIN;
-step s1upgrade: SELECT pg_refstats_build('race3', upgrade => true);
-pg_refstats_build
------------------
-                1
-(1 row)
-
-step s2upgrade: SELECT pg_refstats_build('race3', upgrade => true); <waiting ...>
-step s1c: COMMIT;
-step s2upgrade: <... completed>
-pg_refstats_build
------------------
-                0
-(1 row)
-
-step s2list3: SELECT stxname, stxkeys FROM pg_statistic_ext WHERE stxrelid = 'race3'::regclass;
-stxname        |stxkeys
----------------+-------
-race3_y_refstat|  1 2 3
-(1 row)
-

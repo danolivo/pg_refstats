@@ -336,24 +336,19 @@ free_ref_pairs(List *pairs)
  * type column if the pair has one?  Then we don't add another one: it might
  * have been created by hand, by a script, or restored from a dump.
  *
- * For a pair with a type column, *legacy is set to a statistics object on
- * the two reference columns alone, if there is one: earlier versions of the
- * module created those, and so does the module itself when the type column
- * is added after the pair.  If there are several, one created by the module
- * is preferred, so that an object made by hand can't hide it from an
- * upgrade.  The caller decides what to do with it.
+ * For a pair with a type column, an object on the two reference columns alone
+ * counts too: the module itself creates one when the type column is added
+ * after the pair was complete, and it may have been created by hand.  The
+ * module never drops statistics to change their column set; see the README.
  */
 static bool
-pair_has_statistics(Relation rel, RefPair *pair, Oid *legacy)
+pair_has_statistics(Relation rel, RefPair *pair)
 {
 	List	   *stats = RelationGetStatExtList(rel);
 	ListCell   *lc;
 	AttrNumber	cols[3];
 	int			ncols = pair_columns(pair, cols);
-	bool		legacy_ours = false;
 	bool		found = false;
-
-	*legacy = InvalidOid;
 
 	foreach(lc, stats)
 	{
@@ -369,22 +364,10 @@ pair_has_statistics(Relation rel, RefPair *pair, Oid *legacy)
 
 		(void) SysCacheGetAttr(STATEXTOID, tup, Anum_pg_statistic_ext_stxexprs,
 							   &isnull);
-		if (isnull)
-		{
-			if (keys_match(&form->stxkeys, cols, ncols))
-				found = true;
-			else if (ncols == 3 && !legacy_ours &&
-					 keys_match(&form->stxkeys, cols, 2))
-			{
-				bool		ours = is_our_statistics(statoid);
-
-				if (ours || !OidIsValid(*legacy))
-				{
-					*legacy = statoid;
-					legacy_ours = ours;
-				}
-			}
-		}
+		if (isnull &&
+			(keys_match(&form->stxkeys, cols, ncols) ||
+			 (ncols == 3 && keys_match(&form->stxkeys, cols, 2))))
+			found = true;
 		ReleaseSysCache(tup);
 		if (found)
 			break;
@@ -450,18 +433,10 @@ choose_stat_name(const char *relname, const char *prefix, Oid nspid)
  * counts.  An extension-level DROP must not reach into other sessions'
  * temporary schemas either.
  *
- * A composite pair with a type column that has a statistics object on the two
- * reference columns alone keeps it, unless upgrade is requested: then an
- * object the module created (permanent tables only: temporary ones carry no
- * mark) is dropped and replaced by one that covers the type column too.  The
- * replacement takes over the name, the schema and the statistics target of
- * the old object; its kinds come from pg_refstats.kinds.  Objects created by
- * anyone else are never touched.
- *
- * Returns true if the object was created (or replaced).
+ * Returns true if the object was created.
  */
 static bool
-create_pair_statistics(Relation rel, RefPair *pair, bool upgrade)
+create_pair_statistics(Relation rel, RefPair *pair)
 {
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	bool		is_temp = RelationUsesLocalBuffers(rel);
@@ -472,26 +447,19 @@ create_pair_statistics(Relation rel, RefPair *pair, bool upgrade)
 	char	   *rrefname;
 	char	   *typecolname = NULL;
 	char	   *statname;
-	Oid			statnspid;
-	char	   *statnspname;
-	int			stattarget = -1;
 	StringInfoData cols;
 	StringInfoData sql;
 	int			ret;
 	Oid			statoid;
-	Oid			legacy;
 
 	/* Decide first: build_all() calls this for thousands of tables */
-	if (pair_has_statistics(rel, pair, &legacy))
-		return false;
-	if (OidIsValid(legacy) &&
-		(!upgrade || is_temp || !is_our_statistics(legacy)))
+	if (pair_has_statistics(rel, pair))
 		return false;
 
 	/*
-	 * Copy the names now: the CommandCounterIncrement() calls below rebuild
-	 * the relcache entry, and nothing guarantees that rd_att or rd_rel
-	 * survive it at the same address.
+	 * Copy the names now: the CommandCounterIncrement() below rebuilds the
+	 * relcache entry, and nothing guarantees that rd_att or rd_rel survive
+	 * it at the same address.
 	 */
 	nspname = get_namespace_name(nspid);
 	relname = pstrdup(RelationGetRelationName(rel));
@@ -500,52 +468,7 @@ create_pair_statistics(Relation rel, RefPair *pair, bool upgrade)
 	if (AttributeNumberIsValid(pair->type))
 		typecolname = pstrdup(NameStr(TupleDescAttr(tupdesc, pair->type - 1)->attname));
 
-	if (OidIsValid(legacy))
-	{
-		HeapTuple	tup;
-		Form_pg_statistic_ext form;
-		ObjectAddress obj;
-
-		/*
-		 * The replacement keeps the identity of the old object: its name and
-		 * schema (which may differ from what choose_stat_name() would give
-		 * now, after a rename of the table, ALTER STATISTICS ... RENAME or
-		 * SET SCHEMA, or a numeric suffix) and its statistics target.
-		 */
-		tup = SearchSysCache1(STATEXTOID, ObjectIdGetDatum(legacy));
-		if (!HeapTupleIsValid(tup))
-			elog(ERROR, "cache lookup failed for statistics object %u", legacy);
-		form = (Form_pg_statistic_ext) GETSTRUCT(tup);
-		statname = pstrdup(NameStr(form->stxname));
-		statnspid = form->stxnamespace;
-#if PG_VERSION_NUM >= 170000
-		{
-			bool		isnull;
-			Datum		datum;
-
-			datum = SysCacheGetAttr(STATEXTOID, tup,
-									Anum_pg_statistic_ext_stxstattarget,
-									&isnull);
-			if (!isnull)
-				stattarget = DatumGetInt16(datum);
-		}
-#else
-		stattarget = form->stxstattarget;
-#endif
-		ReleaseSysCache(tup);
-
-		ObjectAddressSet(obj, StatisticExtRelationId, legacy);
-		performDeletion(&obj, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
-		CommandCounterIncrement();
-	}
-	else
-	{
-		statnspid = nspid;
-		statname = choose_stat_name(relname, pair->prefix, nspid);
-	}
-	statnspname = get_namespace_name(statnspid);
-	if (statnspname == NULL)
-		elog(ERROR, "cache lookup failed for namespace %u", statnspid);
+	statname = choose_stat_name(relname, pair->prefix, nspid);
 
 	initStringInfo(&cols);
 	if (typecolname != NULL)
@@ -555,7 +478,7 @@ create_pair_statistics(Relation rel, RefPair *pair, bool upgrade)
 
 	initStringInfo(&sql);
 	appendStringInfo(&sql, "CREATE STATISTICS %s (%s) ON %s FROM %s",
-					 quote_qualified_identifier(statnspname, statname),
+					 quote_qualified_identifier(nspname, statname),
 					 refstats_kinds,
 					 cols.data,
 					 quote_qualified_identifier(nspname, relname));
@@ -566,22 +489,11 @@ create_pair_statistics(Relation rel, RefPair *pair, bool upgrade)
 	if (ret != SPI_OK_UTILITY)
 		elog(ERROR, "%s: SPI_execute returned %d for \"%s\"",
 			 MODULE_NAME, ret, sql.data);
-	if (stattarget >= 0)
-	{
-		resetStringInfo(&sql);
-		appendStringInfo(&sql, "ALTER STATISTICS %s SET STATISTICS %d",
-						 quote_qualified_identifier(statnspname, statname),
-						 stattarget);
-		ret = SPI_execute(sql.data, false, 0);
-		if (ret != SPI_OK_UTILITY)
-			elog(ERROR, "%s: SPI_execute returned %d for \"%s\"",
-				 MODULE_NAME, ret, sql.data);
-	}
 	SPI_finish();
 
 	CommandCounterIncrement();
 
-	statoid = get_statistics_object_oid(list_make2(makeString(statnspname),
+	statoid = get_statistics_object_oid(list_make2(makeString(nspname),
 												   makeString(statname)),
 										false);
 
@@ -603,13 +515,11 @@ create_pair_statistics(Relation rel, RefPair *pair, bool upgrade)
 		CommandCounterIncrement();
 	}
 
-	elog(DEBUG1, "%s: %s statistics %s.%s on %s.%s (%s)",
-		 MODULE_NAME, OidIsValid(legacy) ? "replaced" : "created",
-		 statnspname, statname, nspname, relname, cols.data);
+	elog(DEBUG1, "%s: created statistics %s.%s on %s.%s (%s)",
+		 MODULE_NAME, nspname, statname, nspname, relname, cols.data);
 
 	pfree(cols.data);
 	pfree(sql.data);
-	pfree(statnspname);
 	pfree(statname);
 	if (typecolname)
 		pfree(typecolname);
@@ -623,11 +533,10 @@ create_pair_statistics(Relation rel, RefPair *pair, bool upgrade)
 /*
  * Process one relation.  Runs as the table owner inside a security-restricted
  * operation with GUC changes local to it, as index builds do.
- * Returns the number of statistics objects created; upgrade: see
- * create_pair_statistics().
+ * Returns the number of statistics objects created.
  */
 static int
-process_relation(Oid relid, bool forced, bool temp_ok, bool upgrade)
+process_relation(Oid relid, bool forced, bool temp_ok)
 {
 	Relation	rel;
 	List	   *pairs;
@@ -679,10 +588,8 @@ process_relation(Oid relid, bool forced, bool temp_ok, bool upgrade)
 	 * existing objects.  It conflicts with itself, so two sessions running
 	 * pg_refstats_build() on one table are serialized, and the second one
 	 * sees the objects of the first (acquiring the lock processes pending
-	 * invalidations).  The same holds for an upgrade: the second session
-	 * finds the replacement, not the object the first one dropped.  A no-op
-	 * for a table this transaction has just created or altered: it already
-	 * holds AccessExclusiveLock.
+	 * invalidations).  A no-op for a table this transaction has just created
+	 * or altered: it already holds AccessExclusiveLock.
 	 */
 	LockRelationOid(relid, ShareUpdateExclusiveLock);
 
@@ -693,7 +600,7 @@ process_relation(Oid relid, bool forced, bool temp_ok, bool upgrade)
 
 	foreach(lc, pairs)
 	{
-		if (create_pair_statistics(rel, (RefPair *) lfirst(lc), upgrade))
+		if (create_pair_statistics(rel, (RefPair *) lfirst(lc)))
 			created++;
 	}
 
@@ -781,7 +688,7 @@ process_relation_safely(Oid relid, bool temp_ok)
 
 	PG_TRY();
 	{
-		(void) process_relation(relid, false, temp_ok, false);
+		(void) process_relation(relid, false, temp_ok);
 		ReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(oldcontext);
 		CurrentResourceOwner = oldowner;
@@ -1076,22 +983,16 @@ refstats_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 }
 
 /*
- * pg_refstats_build(rel regclass [, upgrade boolean]) returns integer
+ * pg_refstats_build(rel regclass) returns integer
  *
  * Create statistics on all reference pairs of an existing table.  Works
  * regardless of the automatic-mode settings.  Returns the number of objects
  * created (pairs that already have statistics are skipped).
- *
- * With upgrade, the module's own two-column objects on composite pairs that
- * have a type column are replaced by three-column ones; replacements count
- * as created.  The one-argument variant (the only one in version 1.0) has
- * upgrade false.
  */
 Datum
 pg_refstats_build(PG_FUNCTION_ARGS)
 {
 	Oid			relid = PG_GETARG_OID(0);
-	bool		upgrade = (PG_NARGS() > 1) ? PG_GETARG_BOOL(1) : false;
 	char		relkind = get_rel_relkind(relid);
 
 	if (relkind == '\0')
@@ -1107,15 +1008,14 @@ pg_refstats_build(PG_FUNCTION_ARGS)
 		aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(relkind),
 					   get_rel_name(relid));
 
-	PG_RETURN_INT32(process_relation(relid, true, true, upgrade));
+	PG_RETURN_INT32(process_relation(relid, true, true));
 }
 
 /*
  * pg_refstats_pairs(rel regclass) returns setof (tref text, rref text, type text)
  *
  * Show reference pairs the module recognizes in a table, with the type column
- * of a composite pair (NULL if there is none).  Version 1.0 of the SQL script
- * declares only the first two output columns.
+ * of a composite pair (NULL if there is none).
  */
 Datum
 pg_refstats_pairs(PG_FUNCTION_ARGS)
@@ -1139,10 +1039,6 @@ pg_refstats_pairs(PG_FUNCTION_ARGS)
 
 		values[0] = CStringGetTextDatum(NameStr(TupleDescAttr(tupdesc, pair->tref - 1)->attname));
 		values[1] = CStringGetTextDatum(NameStr(TupleDescAttr(tupdesc, pair->rref - 1)->attname));
-		/*
-		 * With the 1.0 declaration the result has two columns, and the
-		 * third value is never looked at.
-		 */
 		values[2] = (Datum) 0;
 		if (AttributeNumberIsValid(pair->type))
 		{
@@ -1151,6 +1047,7 @@ pg_refstats_pairs(PG_FUNCTION_ARGS)
 		}
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}
+	free_ref_pairs(pairs);
 	relation_close(rel, AccessShareLock);
 
 	return (Datum) 0;

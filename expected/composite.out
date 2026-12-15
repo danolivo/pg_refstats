@@ -52,12 +52,6 @@ SELECT pg_refstats_build('c_mixed');
                  0
 (1 row)
 
-SELECT pg_refstats_build('c_mixed', upgrade => true);
- pg_refstats_build 
--------------------
-                 0
-(1 row)
-
 -- Mixed-case quoted names, as 1C spells them
 CREATE TABLE c_case ("_Fld5_TYPE" bytea, "_Fld5_RTRef" bytea, "_Fld5_RRRef" bytea);
 SELECT statname, columns FROM pg_refstats_objects WHERE rel = 'c_case'::regclass;
@@ -87,7 +81,8 @@ SELECT statname, columns FROM pg_refstats_objects WHERE rel = 'c_add2'::regclass
  c_add2_fld7_refstat | {_fld7_rtref,_fld7_rrref,_fld7_type}
 (1 row)
 
--- The type column after the pair: the two-column object stays ...
+-- The type column after the pair: the two-column object stays, also for a
+-- manual build
 CREATE TABLE c_add3 (_fld8_rtref bytea, _fld8_rrref bytea);
 SELECT statname, columns FROM pg_refstats_objects WHERE rel = 'c_add3'::regclass;
       statname       |          columns          
@@ -114,28 +109,10 @@ SELECT pg_refstats_build('c_add3');
                  0
 (1 row)
 
--- ... until an upgrade replaces it, under the same name
-SELECT pg_refstats_build('c_add3', upgrade => true);
- pg_refstats_build 
--------------------
-                 1
-(1 row)
-
-SELECT statname, columns FROM pg_refstats_objects WHERE rel = 'c_add3'::regclass;
-      statname       |               columns                
----------------------+--------------------------------------
- c_add3_fld8_refstat | {_fld8_rtref,_fld8_rrref,_fld8_type}
-(1 row)
-
-SELECT pg_refstats_build('c_add3', upgrade => true);
- pg_refstats_build 
--------------------
-                 0
-(1 row)
-
 --
--- Upgrading a database built by an earlier version: two-column objects on
--- composite pairs, marked as the module's own
+-- Changing the column set of existing objects: two-column objects on
+-- composite pairs, marked as the module's own (as an earlier version of the
+-- module created them), next to one made by hand
 --
 SET pg_refstats.enable = off;
 CREATE TABLE c_old (_recordertref bytea, _recorderrref bytea,
@@ -146,9 +123,8 @@ CREATE STATISTICS c_old_recorder_refstat (ndistinct, mcv) ON _recordertref, _rec
 CREATE STATISTICS c_old_fld9_refstat (ndistinct, mcv) ON _fld9_rtref, _fld9_rrref FROM c_old;
 COMMENT ON STATISTICS c_old_recorder_refstat IS 'pg_refstats - reference pair statistics';
 COMMENT ON STATISTICS c_old_fld9_refstat IS 'pg_refstats - reference pair statistics';
--- A two-column object somebody created by hand is never replaced
 CREATE STATISTICS c_old_hand (ndistinct) ON _fld10_rtref, _fld10_rrref FROM c_old;
--- Without upgrade, nothing changes
+-- A build leaves them as they are
 SELECT pg_refstats_build_all();
  pg_refstats_build_all 
 -----------------------
@@ -163,33 +139,8 @@ SELECT stxname, stxkeys FROM pg_statistic_ext WHERE stxrelid = 'c_old'::regclass
  c_old_recorder_refstat | 1 2
 (3 rows)
 
--- With it, the module's own object on the composite pair is replaced; the
--- plain pair and the object made by hand are left alone
-SELECT pg_refstats_build_all(upgrade => true);
- pg_refstats_build_all 
------------------------
-                     1
-(1 row)
-
-SELECT stxname, stxkeys, obj_description(oid, 'pg_statistic_ext') AS comment
-FROM pg_statistic_ext WHERE stxrelid = 'c_old'::regclass ORDER BY 1;
-        stxname         | stxkeys |                 comment                 
-------------------------+---------+-----------------------------------------
- c_old_fld9_refstat     | 3 4 5   | pg_refstats - reference pair statistics
- c_old_hand             | 7 8     | 
- c_old_recorder_refstat | 1 2     | pg_refstats - reference pair statistics
-(3 rows)
-
-SELECT pg_refstats_build_all(upgrade => true);
- pg_refstats_build_all 
------------------------
-                     0
-(1 row)
-
--- The other way: drop everything the module created and build it again
-DROP STATISTICS c_old_fld9_refstat;
-CREATE STATISTICS c_old_fld9_refstat (ndistinct, mcv) ON _fld9_rtref, _fld9_rrref FROM c_old;
-COMMENT ON STATISTICS c_old_fld9_refstat IS 'pg_refstats - reference pair statistics';
+-- Drop everything the module created and build it again; the object made by
+-- hand stays
 SELECT pg_refstats_remove() > 0 AS removed;
  removed 
 ---------
@@ -202,13 +153,21 @@ SELECT pg_refstats_build_all() > 0 AS built;
  t
 (1 row)
 
-SELECT stxname, stxkeys FROM pg_statistic_ext WHERE stxrelid = 'c_old'::regclass ORDER BY 1;
-        stxname         | stxkeys 
-------------------------+---------
- c_old_fld9_refstat     | 3 4 5
- c_old_hand             | 7 8
- c_old_recorder_refstat | 1 2
+SELECT stxname, stxkeys, obj_description(oid, 'pg_statistic_ext') AS comment
+FROM pg_statistic_ext WHERE stxrelid = 'c_old'::regclass ORDER BY 1;
+        stxname         | stxkeys |                 comment                 
+------------------------+---------+-----------------------------------------
+ c_old_fld9_refstat     | 3 4 5   | pg_refstats - reference pair statistics
+ c_old_hand             | 7 8     | 
+ c_old_recorder_refstat | 1 2     | pg_refstats - reference pair statistics
 (3 rows)
+
+-- c_add3 got its three-column object the same way
+SELECT statname, columns FROM pg_refstats_objects WHERE rel = 'c_add3'::regclass;
+      statname       |               columns                
+---------------------+--------------------------------------
+ c_add3_fld8_refstat | {_fld8_rtref,_fld8_rrref,_fld8_type}
+(1 row)
 
 --
 -- ANALYZE builds the statistics: 500 references to 5 objects of 2 types,
@@ -354,12 +313,12 @@ ORDER BY m.values::text;
  {"\\x08","\\x00000016","\\x00000000000000000000000000000005"} |     0.125
 (7 rows)
 
--- Objects on temporary tables carry no mark, so an upgrade leaves a
--- two-column object there alone
+-- A two-column object on a temporary composite pair counts as statistics
+-- on the pair
 CREATE TEMP TABLE tt_c2 (_fld12_type bytea, _fld12_rtref bytea, _fld12_rrref bytea);
 DROP STATISTICS pg_temp.tt_c2_fld12_refstat;
 CREATE STATISTICS pg_temp.tt_c2_fld12_refstat ON _fld12_rtref, _fld12_rrref FROM tt_c2;
-SELECT pg_refstats_build('tt_c2', upgrade => true);
+SELECT pg_refstats_build('tt_c2');
  pg_refstats_build 
 -------------------
                  0
@@ -386,7 +345,7 @@ SELECT statname, columns, kinds FROM pg_refstats_objects WHERE rel = 'r3'::regcl
  r3_fld13_refstat | {_fld13_type,_fld13_rtref,_fld13_rrref} | {d}
 (1 row)
 
--- a dump made with an earlier version: the pair alone; an upgrade fixes it
+-- a dump made with an earlier version: the pair alone
 CREATE TABLE r4 (_fld14_type bytea, _fld14_rtref bytea, _fld14_rrref bytea, x bytea);
 CREATE STATISTICS public.r4_fld14_refstat (ndistinct) ON _fld14_rtref, _fld14_rrref FROM public.r4;
 COMMENT ON STATISTICS public.r4_fld14_refstat IS 'pg_refstats - reference pair statistics';
@@ -394,18 +353,6 @@ SELECT statname, columns, kinds FROM pg_refstats_objects WHERE rel = 'r4'::regcl
      statname     |           columns           | kinds 
 ------------------+-----------------------------+-------
  r4_fld14_refstat | {_fld14_rtref,_fld14_rrref} | {d}
-(1 row)
-
-SELECT pg_refstats_build('r4', upgrade => true);
- pg_refstats_build 
--------------------
-                 1
-(1 row)
-
-SELECT statname, columns, kinds FROM pg_refstats_objects WHERE rel = 'r4'::regclass;
-     statname     |                 columns                 | kinds 
-------------------+-----------------------------------------+-------
- r4_fld14_refstat | {_fld14_type,_fld14_rtref,_fld14_rrref} | {d,m}
 (1 row)
 
 -- the name with other columns is a conflict, as before
@@ -483,111 +430,7 @@ SELECT count(*) FROM pg_statistic_ext WHERE stxname LIKE 'd1%' OR stxname LIKE '
      0
 (1 row)
 
---
--- An upgrade keeps the identity of the replaced object
---
-SET pg_refstats.enable = off;
-CREATE TABLE u1 (_fld19_type bytea, _fld19_rtref bytea, _fld19_rrref bytea,
-                 _fld20_type bytea, _fld20_rtref bytea, _fld20_rrref bytea,
-                 _fld21_type bytea, _fld21_rtref bytea, _fld21_rrref bytea,
-                 _fld22_type bytea, _fld22_rtref bytea, _fld22_rrref bytea);
-RESET pg_refstats.enable;
-CREATE SCHEMA u_stats;
--- created under the table's old name, with a numeric suffix
-CREATE STATISTICS u1_old_fld19_refstat1 (ndistinct) ON _fld19_rtref, _fld19_rrref FROM u1;
--- moved to another schema
-CREATE STATISTICS u1_fld20_refstat (ndistinct) ON _fld20_rtref, _fld20_rrref FROM u1;
-ALTER STATISTICS u1_fld20_refstat SET SCHEMA u_stats;
--- with its own statistics target
-CREATE STATISTICS u1_fld21_refstat (ndistinct) ON _fld21_rtref, _fld21_rrref FROM u1;
-ALTER STATISTICS u1_fld21_refstat SET STATISTICS 50;
--- a hand-made object created first (lower OID) next to the module's own one
-CREATE STATISTICS u1_hand (ndistinct) ON _fld22_rtref, _fld22_rrref FROM u1;
-CREATE STATISTICS u1_fld22_refstat (ndistinct) ON _fld22_rtref, _fld22_rrref FROM u1;
-COMMENT ON STATISTICS u1_old_fld19_refstat1 IS 'pg_refstats - reference pair statistics';
-COMMENT ON STATISTICS u_stats.u1_fld20_refstat IS 'pg_refstats - reference pair statistics';
-COMMENT ON STATISTICS u1_fld21_refstat IS 'pg_refstats - reference pair statistics';
-COMMENT ON STATISTICS u1_fld22_refstat IS 'pg_refstats - reference pair statistics';
-ALTER TABLE u1 RENAME TO u1_new;
-SET pg_refstats.kinds = 'ndistinct, mcv, dependencies';
-SELECT pg_refstats_build('u1_new', upgrade => true);
- pg_refstats_build 
--------------------
-                 4
-(1 row)
-
-RESET pg_refstats.kinds;
--- names, schemas and the target are kept; kinds come from pg_refstats.kinds
-SELECT s.stxnamespace::regnamespace AS schema, s.stxname, s.stxkeys,
-       s.stxstattarget, s.stxkind,
-       obj_description(s.oid, 'pg_statistic_ext') IS NOT NULL AS ours
-FROM pg_statistic_ext s WHERE s.stxrelid = 'u1_new'::regclass ORDER BY 2;
- schema  |        stxname        | stxkeys  | stxstattarget | stxkind | ours 
----------+-----------------------+----------+---------------+---------+------
- u_stats | u1_fld20_refstat      | 4 5 6    |               | {d,f,m} | t
- public  | u1_fld21_refstat      | 7 8 9    |            50 | {d,f,m} | t
- public  | u1_fld22_refstat      | 10 11 12 |               | {d,f,m} | t
- public  | u1_hand               | 11 12    |               | {d}     | f
- public  | u1_old_fld19_refstat1 | 1 2 3    |               | {d,f,m} | t
-(5 rows)
-
-SELECT pg_refstats_build('u1_new', upgrade => true);
- pg_refstats_build 
--------------------
-                 0
-(1 row)
-
--- objects without data are ignored by the planner: ANALYZE fills them
-INSERT INTO u1_new (_fld21_type, _fld21_rtref, _fld21_rrref)
-SELECT '\x08', '\x00000001', decode(lpad(to_hex(i % 7), 32, '0'), 'hex')
-FROM generate_series(1, 100) i;
-ANALYZE u1_new;
-SELECT s.stxname, d.stxdndistinct IS NOT NULL AS has_ndistinct,
-       d.stxdmcv IS NOT NULL AS has_mcv
-FROM pg_statistic_ext s JOIN pg_statistic_ext_data d ON d.stxoid = s.oid
-WHERE s.stxrelid = 'u1_new'::regclass AND s.stxname = 'u1_fld21_refstat';
-     stxname      | has_ndistinct | has_mcv 
-------------------+---------------+---------
- u1_fld21_refstat | t             | t
-(1 row)
-
-DROP TABLE u1_new;
-DROP SCHEMA u_stats;
---
--- Version 1.0 of the SQL interface works with the new library, and the
--- update adds the type column and the upgrade option
---
-DROP EXTENSION pg_refstats;
-CREATE EXTENSION pg_refstats VERSION '1.0';
-CREATE ROLE refstats_builder;
-GRANT EXECUTE ON FUNCTION pg_refstats_build(regclass) TO refstats_builder;
-SELECT * FROM pg_refstats_pairs('c_case');
-    tref     |    rref     
--------------+-------------
- _Fld5_RTRef | _Fld5_RRRef
-(1 row)
-
-SELECT pg_refstats_build('c_case');
- pg_refstats_build 
--------------------
-                 1
-(1 row)
-
--- automatic mode does not depend on the SQL interface
-CREATE TABLE c_v10 (_fld15_type bytea, _fld15_rtref bytea, _fld15_rrref bytea);
-SELECT statname, columns FROM pg_refstats_objects WHERE rel = 'c_v10'::regclass;
-      statname       |                 columns                 
----------------------+-----------------------------------------
- c_v10_fld15_refstat | {_fld15_type,_fld15_rtref,_fld15_rrref}
-(1 row)
-
-ALTER EXTENSION pg_refstats UPDATE TO '1.1';
-SELECT * FROM pg_refstats_pairs('c_case');
-    tref     |    rref     |    type    
--------------+-------------+------------
- _Fld5_RTRef | _Fld5_RRRef | _Fld5_TYPE
-(1 row)
-
+-- The extension's functions
 SELECT p.proname, pg_get_function_arguments(p.oid) AS args
 FROM pg_proc p JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
 WHERE d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
@@ -596,33 +439,11 @@ ORDER BY 1, 2;
         proname        |                           args                            
 -----------------------+-----------------------------------------------------------
  pg_refstats_build     | rel regclass
- pg_refstats_build     | rel regclass, upgrade boolean
  pg_refstats_build_all | 
- pg_refstats_build_all | upgrade boolean
  pg_refstats_pairs     | rel regclass, OUT tref text, OUT rref text, OUT type text
  pg_refstats_remove    | 
-(6 rows)
-
--- the one-argument functions are kept, with their privileges
-SELECT has_function_privilege('refstats_builder', 'pg_refstats_build(regclass)', 'EXECUTE');
- has_function_privilege 
-------------------------
- t
-(1 row)
-
-SELECT pg_refstats_build('c_case') AS one_table, pg_refstats_build_all() > 0 AS all_tables;
- one_table | all_tables 
------------+------------
-         0 | t
-(1 row)
-
-SELECT pg_refstats_build_all(NULL);
- pg_refstats_build_all 
------------------------
-                      
-(1 row)
+(4 rows)
 
 DROP EXTENSION pg_refstats;
-DROP ROLE refstats_builder;
-DROP TABLE c_mixed, c_case, c_add1, c_add2, c_add3, c_old, c_data, c_v10, r3, r4, r5, r6;
+DROP TABLE c_mixed, c_case, c_add1, c_add2, c_add3, c_old, c_data, r3, r4, r5, r6;
 DROP FUNCTION est_rows(text);

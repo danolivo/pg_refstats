@@ -7,7 +7,7 @@ OBJS = \
 PGFILEDESC = "pg_refstats - extended statistics on 1C reference column pairs"
 
 EXTENSION = pg_refstats
-DATA = pg_refstats--1.0.sql pg_refstats--1.0--1.1.sql
+DATA = pg_refstats--1.0.sql
 
 REGRESS = permanent temp functions composite
 ISOLATION = concurrent_build

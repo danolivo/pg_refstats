@@ -4,18 +4,22 @@
 \echo Use "CREATE EXTENSION pg_refstats" to load this file. \quit
 
 --
--- Reference pairs (<prefix>TRef, <prefix>RRef) the module recognizes in a table
+-- Reference pairs (<prefix>TRef, <prefix>RRef) the module recognizes in a
+-- table.  type is the type column (<p>_TYPE) of a composite pair
+-- (<p>_RTRef, <p>_RRRef), NULL if there is none; such a pair gets a
+-- statistics object on all three columns.
 --
 CREATE FUNCTION pg_refstats_pairs(rel regclass,
-                                  OUT tref text, OUT rref text)
+                                  OUT tref text, OUT rref text, OUT type text)
 RETURNS SETOF record
 AS 'MODULE_PATHNAME', 'pg_refstats_pairs'
 LANGUAGE C STRICT VOLATILE;
 
 --
 -- Create statistics on every reference pair of an existing table.
--- Pairs that already have a statistics object on exactly these two columns
--- are skipped.  Returns the number of objects created.
+-- Pairs that already have a statistics object on exactly their columns
+-- (or, for a composite pair with a type column, on the two reference
+-- columns alone) are skipped.  Returns the number of objects created.
 --
 CREATE FUNCTION pg_refstats_build(rel regclass)
 RETURNS integer
